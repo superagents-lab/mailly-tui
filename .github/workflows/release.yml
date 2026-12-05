@@ -1,0 +1,96 @@
+# Release when package.json's version changes on main.
+#
+# Each step checks first and does only what's missing, so a re-run (or the
+# manual "Run workflow" button) finishes a release that stopped halfway:
+#   1. tests pass
+#   2. tag v<version> exists
+#   3. GitHub Release v<version> exists, notes from the commits since the last tag
+#   4. mailly-tui@<version> is on npm
+#
+# npm publishes through Trusted Publishing (OIDC): no NPM_TOKEN secret. Set it up
+# once on npmjs.com → mailly-tui → Settings → Trusted publishing → GitHub Actions:
+# owner superagents-lab, repository mailly-tui, workflow file release.yml.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write # tags and releases
+  id-token: write # npm Trusted Publishing
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tags and history for release notes
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false # a publishing job keeps no dependency cache that could be poisoned
+
+      # Trusted Publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@latest
+
+      - name: Read version
+        id: version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - run: npm test
+
+      - name: Tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "$TAG already exists"
+          else
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "$TAG"
+          fi
+
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+            exit 0
+          fi
+          prev=$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)
+          range="${prev:+$prev..}$TAG"
+          {
+            echo "## Changes"
+            echo
+            git log "$range" --no-merges --pretty='- %s (%h)' | grep -v 'chore: release' || echo "- Maintenance release"
+            if [ -n "$prev" ]; then
+              echo
+              echo "**Full changelog**: https://github.com/$GITHUB_REPOSITORY/compare/$prev...$TAG"
+            fi
+          } > notes.md
+          gh release create "$TAG" --title "mailly-tui $TAG" --notes-file notes.md --verify-tag
+
+      - name: Publish to npm
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if npm view "mailly-tui@$VERSION" version >/dev/null 2>&1; then
+            echo "mailly-tui@$VERSION is already on npm"
+          else
+            npm publish --access public
+          fi

@@ -1,0 +1,27 @@
+{
+  "name": "mailly-tui",
+  "version": "0.0.0",
+  "description": "Mailly in your terminal: read mail, reply, and send the drafts your agents write. Works in any terminal, with optional Rex integration",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/superagents-lab/mailly-tui#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/superagents-lab/mailly-tui.git"
+  },
+  "bugs": {
+    "url": "https://github.com/superagents-lab/mailly-tui/issues"
+  },
+  "keywords": ["mailly", "email", "inbox", "tui", "terminal", "agents", "rex"],
+  "bin": {
+    "mailly-tui": "bin/mailly-tui.js",
+    "mly": "bin/mailly-tui.js"
+  },
+  "files": ["bin", "src", "lua", "README.md", "LICENSE"],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}
