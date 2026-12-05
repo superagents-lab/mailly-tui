@@ -68,3 +68,17 @@ test("keys, wheel and clicks parse", () => {
   assert.deepEqual(parseKeys("j\x1b[A\r\x1b"), [{ name: "text", text: "j" }, { name: "up" }, { name: "enter" }, { name: "escape" }]);
   assert.deepEqual(parseKeys("\x1b[<0;5;7M\x1b[<64;1;1M"), [{ name: "click", x: 4, y: 6 }, { name: "wheel-up", x: 0, y: 0 }]);
 });
+
+test("the Rex block points at Node's stable symlink, not a versioned directory", async () => {
+  const { stablePath } = await import("../src/install.js");
+  const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const root = mkdtempSync(tmpdir() + "/mly-node-");
+  mkdirSync(`${root}/node/v22.1.0/lib/mailly-tui/lua`, { recursive: true });
+  writeFileSync(`${root}/node/v22.1.0/lib/mailly-tui/lua/mailly.lua`, "");
+  symlinkSync(`${root}/node/v22.1.0`, `${root}/node/current`);
+  assert.equal(stablePath(`${root}/node/v22.1.0/lib/mailly-tui/lua/mailly.lua`), `${root}/node/current/lib/mailly-tui/lua/mailly.lua`);
+  mkdirSync(`${root}/node/v20.0.0/lib`, { recursive: true });
+  writeFileSync(`${root}/node/v20.0.0/lib/x`, "");
+  assert.equal(stablePath(`${root}/node/v20.0.0/lib/x`), `${root}/node/v20.0.0/lib/x`, "current points elsewhere");
+});
