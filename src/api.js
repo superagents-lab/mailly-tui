@@ -60,18 +60,27 @@ export class MaillyClient {
     return this.request("GET", "/inbox/addresses");
   }
 
-  threads({ cursor, q, limit = 50 } = {}) {
-    return this.request("GET", "/inbox/threads", { query: { cursor, q, limit, ...(q ? { match: "fuzzy" } : {}) } });
+  /**
+   * Conversations, newest first. `folder` is "inbox" or "quarantine" (held as spam); `unread` lists
+   * only those with unread mail. The first page also carries unread_threads, the total unread.
+   */
+  threads({ cursor, q, limit = 50, folder = "inbox", addressId, unread = false } = {}) {
+    return this.request("GET", "/inbox/threads", {
+      query: {
+        cursor, q, limit, ...(q ? { match: "fuzzy" } : {}), ...(folder !== "inbox" ? { folder } : {}),
+        address_id: addressId, ...(unread ? { unread: "true" } : {}),
+      },
+    });
   }
 
-  thread(threadId) {
-    return this.request("GET", `/inbox/threads/${encodeURIComponent(threadId)}`);
+  thread(threadId, { folder = "inbox" } = {}) {
+    return this.request("GET", `/inbox/threads/${encodeURIComponent(threadId)}`, { query: folder !== "inbox" ? { folder } : {} });
   }
 
-  /** The body as Markdown converted by Mailly (from the HTML when there is one). */
+  /** The body as text and HTML (without format, Mailly returns both). */
   content(messageId, { stripQuotes = false } = {}) {
     return this.request("GET", `/inbox/messages/${encodeURIComponent(messageId)}/content`, {
-      query: { format: "markdown", strip_quotes: stripQuotes ? "true" : undefined },
+      query: { strip_quotes: stripQuotes ? "true" : undefined },
     });
   }
 
@@ -80,8 +89,10 @@ export class MaillyClient {
     return this.request("GET", "/inbox/messages/wait", { query: { cursor, timeout }, signal });
   }
 
-  setThreadRead(threadId, isRead) {
-    return this.request("PATCH", `/inbox/threads/${encodeURIComponent(threadId)}/read-state`, { body: { is_read: isRead } });
+  setThreadRead(threadId, isRead, { folder = "inbox" } = {}) {
+    return this.request("PATCH", `/inbox/threads/${encodeURIComponent(threadId)}/read-state`, {
+      body: { is_read: isRead, ...(folder !== "inbox" ? { folder } : {}) },
+    });
   }
 
   drafts() {

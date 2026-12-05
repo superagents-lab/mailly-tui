@@ -66,5 +66,5 @@ test("hand-off lists only other terminal panes in this window and never presses 
 
 test("keys, wheel and clicks parse", () => {
   assert.deepEqual(parseKeys("j\x1b[A\r\x1b"), [{ name: "text", text: "j" }, { name: "up" }, { name: "enter" }, { name: "escape" }]);
-  assert.deepEqual(parseKeys("\x1b[<0;5;7M\x1b[<64;1;1M"), [{ name: "click", x: 4, y: 6 }, { name: "wheel-up" }]);
+  assert.deepEqual(parseKeys("\x1b[<0;5;7M\x1b[<64;1;1M"), [{ name: "click", x: 4, y: 6 }, { name: "wheel-up", x: 0, y: 0 }]);
 });

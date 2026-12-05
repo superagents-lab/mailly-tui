@@ -12,7 +12,7 @@ const clientFor = (api, key = "test-key") => new MaillyClient(new Session({
   env: { MAILLY_API_KEY: key, MAILLY_TUI_HOME: mkdtempSync(join(tmpdir(), "mly-api-")) },
 }));
 
-test("reads threads, a thread and Markdown bodies", async () => {
+test("reads threads, a thread and bodies as text and HTML", async () => {
   const api = await startMockApi();
   try {
     const c = clientFor(api);
@@ -21,8 +21,9 @@ test("reads threads, a thread and Markdown bodies", async () => {
     const thread = await c.thread("t3");
     assert.equal(thread.messages.length, 2);
     const body = await c.content("m2", { stripQuotes: true });
-    assert.doesNotMatch(body.content.markdown, /quoted/);
-    assert.equal(api.log.at(-1).query.format, "markdown");
+    assert.match(body.content.html, /yourbank/);
+    assert.doesNotMatch(body.content.html, /quoted/);
+    assert.equal(api.log.at(-1).query.format, undefined);
     const ua = api.log.at(-1).headers["user-agent"];
     assert.match(ua, /^mailly-tui\//);
   } finally {
@@ -88,6 +89,41 @@ test("editing a draft needs its current revision and returns the next one", asyn
     await assert.rejects(c.discardDraft("d1", 1), (e) => e instanceof ApiError && e.status === 409);
     await c.discardDraft("d1", 2);
     assert.equal(api.data.drafts[0].status, "discarded");
+  } finally {
+    await api.close();
+  }
+});
+
+test("spam is its own folder, and lists narrow to one address", async () => {
+  const api = await startMockApi();
+  try {
+    const c = clientFor(api);
+    const spam = await c.threads({ folder: "quarantine" });
+    assert.deepEqual(spam.threads.map((t) => t.thread_id), ["t5"]);
+    assert.equal(api.log.at(-1).query.folder, "quarantine");
+    const held = await c.thread("t5", { folder: "quarantine" });
+    assert.equal(held.messages[0].quarantine_reason, "Failed SPF and DMARC");
+    await c.setThreadRead("t5", true, { folder: "quarantine" });
+    assert.deepEqual(api.data.readState.at(-1), { thread: "t5", is_read: true, folder: "quarantine" });
+    await c.threads({ addressId: "a1" });
+    assert.equal(api.log.at(-1).query.address_id, "a1");
+    assert.equal(api.log.at(-1).query.folder, undefined, "inbox is the default, not sent");
+  } finally {
+    await api.close();
+  }
+});
+
+test("Unread is Mailly's own list, with the total on the first page", async () => {
+  const api = await startMockApi();
+  try {
+    const c = clientFor(api);
+    const all = await c.threads();
+    assert.equal(all.unread_threads, 2);
+    const unread = await c.threads({ unread: true });
+    assert.deepEqual(unread.threads.map((t) => t.thread_id), ["t1", "t2"]);
+    assert.equal(api.log.at(-1).query.unread, "true");
+    await c.threads();
+    assert.equal(api.log.at(-1).query.unread, undefined);
   } finally {
     await api.close();
   }

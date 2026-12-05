@@ -18,9 +18,16 @@ export function palette(dark = true) {
   const borderHex = dark ? "#4A5568" : "#94A3B8";
   const mutedHex = dark ? "#8B98A9" : "#64748B";
   const wash = `48;2;${dark ? "27;42;61" : "227;238;251"}`;
+  // The selected row of a list that doesn't have the keys: still marked, more quietly.
+  const idleWash = `48;2;${dark ? "38;42;50" : "236;239;244"}`;
+  const barBg = `48;2;${dark ? "33;38;46" : "232;236;241"}`;
+  const cardBg = `48;2;${dark ? "24;29;37" : "243;245;248"}`;
+  const washed = (bg) => (text) => `${ESC}${bg}m${text.replaceAll(`${ESC}0m`, `${ESC}0;${bg}m`)}${ESC}0m`;
   return {
     dark,
     bold: sgr("1"),
+    italic: sgr("3"),
+    strike: sgr("9"),
     dim: sgr(fgRgb(mutedHex)),
     border: sgr(fgRgb(borderHex)),
     brand: sgr(fgRgb(accentHex)),
@@ -31,14 +38,18 @@ export function palette(dark = true) {
     down: sgr(fgRgb(downHex)),
     downBold: sgr(`1;${fgRgb(downHex)}`),
     link: (text, url) => (text ? hyperlink(url, sgr(`4;${fgRgb(accentHex)}`)(text)) : ""),
-    selected: (text) => `${ESC}${wash}m${text.replaceAll(`${ESC}0m`, `${ESC}0;${wash}m`)}${ESC}0m`,
+    selected: washed(wash),
+    selectedIdle: washed(idleWash),
+    // The frame (top bar, key hints) and the card that heads each message in the reader.
+    bar: washed(barBg),
+    card: washed(cardBg),
   };
 }
 
 const id = (t) => t;
 export const PLAIN = {
-  dark: true, bold: id, dim: id, border: id, brand: id, brandBold: id, up: id, warn: id,
-  warnBold: id, down: id, downBold: id, link: id, selected: id,
+  dark: true, bold: id, italic: id, strike: id, dim: id, border: id, brand: id, brandBold: id, up: id, warn: id,
+  warnBold: id, down: id, downBold: id, link: id, selected: id, selectedIdle: id, bar: id, card: id,
 };
 
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\]8;;[^\x1b]*\x1b\\/g;

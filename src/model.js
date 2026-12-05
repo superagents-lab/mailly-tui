@@ -1,5 +1,7 @@
 // Pure helpers between the API's JSON and what the screen shows: every string from an email goes
 // through cleanLine/cleanText here, so the views never touch raw mail. No I/O.
+import { bodyLines, parseBody } from "./markdown.js";
+import { PLAIN } from "./term.js";
 import { cleanLine, cleanText } from "./sanitize.js";
 
 export const PENDING_DRAFT = new Set(["pending", "failed", "sending"]);
@@ -79,23 +81,18 @@ export function messageView(m) {
     })),
     text: cleanText(m.text_body || ""),
     snippet: cleanLine(m.snippet),
+    // Mail Mailly held as spam: the reason it gives, or true.
+    held: m.folder === "quarantine" ? cleanLine(m.quarantine_reason) || true : false,
   };
 }
 
 /**
- * Markdown from Mailly, made readable as plain text: a link shows the address it really goes to
- * (a link's words can claim anything), images become a short marker.
+ * A body's Markdown as plain text, for quoting in a reply: laid out the way the reader shows it
+ * (tables in columns, quotes kept), with the links listed by number under it.
  */
-export function readableBody(markdown) {
-  return cleanText(markdown)
-    .replace(/!\[([^\]]*)\]\(([^)\s]*)[^)]*\)/g, (_, alt) => `[image${alt.trim() ? `: ${alt.trim()}` : ""}]`)
-    .replace(/\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (_, text, url) => {
-      const t = text.trim();
-      if (!t || t === url || `mailto:${t}` === url) return url.replace(/^mailto:/, "");
-      return `${t} <${url}>`;
-    })
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+export function readableBody(markdown, width = 72) {
+  const { lines, footnotes } = bodyLines(parseBody(cleanText(markdown)), width, PLAIN, { showQuotes: true });
+  return [...lines, ...(footnotes.length ? ["", ...footnotes] : [])].join("\n").trim();
 }
 
 /** Collapses each run of quoted (">") lines into one marker line. */

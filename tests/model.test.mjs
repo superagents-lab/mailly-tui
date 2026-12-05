@@ -20,12 +20,11 @@ test("thread rows and message views carry no escape sequences from mail", () => 
   assert.equal(view.attachments[0].name, "invoicefdp.exe");
 });
 
-test("links show where they really go", () => {
+test("a body quoted in a reply is plain text, with links listed by number", () => {
   assert.equal(readableBody("Click [https://yourbank.example/login](https://evil.example/steal) now."),
-    "Click https://yourbank.example/login <https://evil.example/steal> now.");
-  assert.equal(readableBody("[https://a.example](https://a.example)"), "https://a.example");
-  assert.equal(readableBody("mail [me@x.io](mailto:me@x.io)"), "mail me@x.io");
-  assert.equal(readableBody("![logo](https://x/y.png) hi"), "[image: logo] hi");
+    "Click https://yourbank.example/login[1] (goes to evil.example) now.\n\n[1] evil.example/steal");
+  assert.equal(readableBody("mail [me@x.io](mailto:me@x.io) e\\-mail"), "mail me@x.io e-mail");
+  assert.equal(readableBody("![Acme](https://x/y.png) hi\n\n> old"), "[image: Acme] hi\n\n│ old");
 });
 
 test("quotes collapse into one marker per run", () => {

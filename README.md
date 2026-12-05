@@ -1,12 +1,12 @@
 # mailly-tui
 
-Your [Mailly](https://mailly.site) inbox in the terminal. Read mail, reply, write new mail, and send the reply drafts your agents save, without leaving the terminal your agents run in. It works in any terminal (Ghostty, iTerm2, Terminal, tmux, SSH), and in [Rex](https://www.superlogical.com/rex) it opens beside your agents and can hand a conversation to one of them.
+Your [Mailly](https://mailly.site) inbox in the terminal. Read mail, reply, write new mail, and send the reply drafts your agents save, without leaving the terminal your agents run in. It works in any terminal (Ghostty, iTerm2, Terminal, tmux, SSH), and in [Rex](https://www.superlogical.com/rex) it opens below your agents and can hand a conversation to one of them.
 
 The command is `mly`.
 
 ## Install
 
-Needs Node.js 20 or later. No other dependencies.
+Needs Node.js 20.19 or later.
 
 ```sh
 npm install --global mailly-tui
@@ -20,23 +20,31 @@ No browser on this machine (an SSH session)? Set `MAILLY_API_KEY` to a Mailly AP
 
 ## Use
 
-Three views, switched with `1`, `2`, `3`:
+Four lists along the top, switched with `1` to `4` or a click:
 
-- **Inbox**: conversations, newest first. Unread ones are marked `●`. In a wide terminal the selected conversation shows beside the list.
-- **Thread**: the conversation, oldest message first. Quoted text is folded; `z` shows it.
+- **Inbox**: conversations, newest first. Unread ones are marked `●`.
+- **Unread**: only the unread ones. A conversation you read here stays listed until you leave, so the list doesn't jump.
 - **Drafts**: reply drafts your agents saved through the Mailly MCP server or CLI, waiting for you to send.
+- **Spam**: mail Mailly held back, with the reason it gives. You can read it but not reply; release it in Mailly first.
+
+`To: all addresses ▾` at the right of the tabs (or `i`) narrows the lists to mail sent to one of your addresses.
+
+In a wide terminal (100 columns or more) the selected conversation shows beside the list; in a narrow one, `Enter` opens it full screen. A conversation shows its oldest message first, with the sender on a shaded card. Quoted text is folded; `z` shows it. HTML formatting is shown as terminal styles, tables as columns, images as short placeholders, and links as numbered text (`[3]`) you open with a click or `o`, which first shows where the link really goes. A link whose words name another site than it goes to is flagged in place.
 
 New mail appears as it arrives.
 
 | Key | Does |
 | --- | --- |
-| `↑` `↓` / `j` `k` / wheel | Move, or scroll a conversation |
-| `Enter` / click | Open |
+| `↑` `↓` / `j` `k` | Move, or scroll a conversation |
+| Wheel | Scroll whatever is under the pointer (it never changes which conversation is selected) |
+| `Enter` / click | Open. Only a click on the list selects or opens a conversation; a click in the mail beside it just moves the keys there |
 | `Esc` | Back |
 | `/` | Search senders, recipients and subjects (bodies aren't searched) |
-| `u` | Only unread conversations |
+| `1` `2` `3` `4` | Inbox, Unread, Drafts, Spam (`u` switches between Inbox and Unread) |
+| `i` | Show mail sent to one of your addresses, or all of them |
 | `a` / `A` | Reply / reply to everyone |
 | `c` | New email |
+| `o` / click a link | Open or copy a link: it first shows the site and the full address, and opens only after `Enter` |
 | `h` | Hand the conversation to an agent (see below) |
 | `m` | Mark the conversation read or unread |
 | `z` | Show or hide quoted text |
@@ -47,7 +55,7 @@ New mail appears as it arrives.
 | `t` | Light or dark colors |
 | `q` | Back, or quit from the inbox |
 
-Opening a conversation marks it read after a moment; `--no-auto-read` turns that off.
+A conversation you open, or select so it shows beside the list, is marked read after it has been on screen for a moment; `--no-auto-read` turns that off.
 
 ### Writing and sending
 
@@ -93,20 +101,22 @@ Then press **Cmd+Shift+P** in Rex and type **Mailly**:
 
 | Action | Name | Does |
 | --- | --- | --- |
-| Mailly: Open Inbox | `mailly_open` | Opens the inbox beside the focused pane, or focuses the one already open in this tab |
+| Mailly: Open Inbox | `mailly_open` | Opens the inbox below the focused pane, or focuses the one already open in this tab |
 | Mailly: Open in New Tab | `mailly_tab` | Opens the inbox in its own tab |
 | Mailly: Review Drafts | `mailly_drafts` | Opens the drafts in a floating layer |
 | Mailly: Open Conversation | `mailly_thread` | `rex do mailly_thread thread_id=…` shows a conversation |
 
 No keys are bound by default. Add a line after the Mailly block, such as `rex.bind("cmd+shift+m", "mailly_open")`.
 
+The inbox opens below the focused pane, so it gets the window's full width and shows the list and the mail side by side (that needs 100 columns). To open it on the right instead, add `split = "right"` to the `setup({ … })` call in the Mailly block.
+
 ## Safety
 
 Mail is written by strangers. mly treats it that way:
 
 - Everything from an email (body, subject, names, addresses, attachment names) is stripped of terminal control sequences before it's shown, so a message can't change your window title, write to your clipboard, fake a link or redraw the screen.
-- HTML mail is converted to text by Mailly; mly never renders HTML.
-- A link shows the address it really goes to, next to its words.
+- HTML mail is turned into text on your machine ([html-to-text](https://www.npmjs.com/package/html-to-text)): no scripts run and no images or other remote content load, so opening a mail doesn't tell the sender. Hidden preheaders and tracking pixels are dropped; tables of data are laid out in columns.
+- Every link is listed with the address it really goes to. When a link's words name one site and it goes to another, the real site is shown in warning colors right after it. `o` shows a link's full address before opening it, and only opens web and mailto links.
 - Mail is never passed to an agent by mly; only the conversation's ID is.
 
 ## Options

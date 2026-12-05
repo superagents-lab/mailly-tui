@@ -13,6 +13,8 @@ export function fixtureData() {
       text_body: "Hi!\n\nDoes Pro include price alerts?\n\nThanks,\nAda", is_read: 0, received_at: now - 600,
       attachments: [], to_recipients: [{ address: "me@example.com", name: null }], cc_recipients: [],
       markdown: "Hi!\n\nDoes **Pro** include price alerts? See [our pricing](https://example.com/pricing).\n\nThanks,\nAda",
+      html: "<p>Hi!</p><p>Does <b>Pro</b> include price alerts? See <a href=\"https://example.com/pricing\">our pricing</a>.</p>"
+        + "<table><tr><th>Plan</th><th>Alerts</th></tr><tr><td>Free</td><td>3</td></tr><tr><td>Pro</td><td>100</td></tr></table><p>Thanks,<br>Ada</p>",
     },
     {
       id: "m2", thread_id: "t2", direction: "inbound", from_name: "Mallory \x1b]0;pwned\x07Evil", from_address: "mallory@evil.example",
@@ -20,6 +22,8 @@ export function fixtureData() {
       text_body: "Pay now\x1b]52;c;cm0gLXJmIH4=\x07 or else\rOverwritten", is_read: 0, received_at: now - 7200,
       attachments: [{ filename: "invoice‮fdp.exe", size: 20480 }], to_recipients: [], cc_recipients: [],
       markdown: "Click [https://yourbank.example/login](https://evil.example/steal) now.\n\n> earlier quoted line\n> another quoted line",
+      html: "<div style=\"display:none\">preheader \x1b]0;x\x07</div><p>Click <a href=\"https://evil.example/steal\">https://yourbank.example/login</a> now &#27;[2J.</p>"
+        + "<blockquote>earlier quoted line<br>another quoted line</blockquote>",
     },
     {
       id: "m3", thread_id: "t3", direction: "inbound", from_name: "王小明", from_address: "xm@example.cn",
@@ -34,6 +38,12 @@ export function fixtureData() {
       text_body: "可以的，登录同一个账号即可。", is_read: 1, received_at: now - 86400,
       attachments: [], to_recipients: [], cc_recipients: [], markdown: "可以的，登录同一个账号即可。",
     },
+    {
+      id: "m5", thread_id: "t5", direction: "inbound", folder: "quarantine", quarantine_reason: "Failed SPF and DMARC",
+      from_name: "Prize Desk", from_address: "win@prize.example", to_address: "sales@example.com",
+      subject: "You won a prize", snippet: "Claim it now", text_body: "Claim it now", is_read: 0, received_at: now - 3600,
+      attachments: [], to_recipients: [], cc_recipients: [], markdown: "Claim it now",
+    },
   ];
   const drafts = [
     { id: "d1", workspace_id: "x", anchor_email_id: "m1", thread_id: "t1", text: "Hi Ada,\n\nYes, Pro includes price alerts.\n\nBest,\nSam", revision: 1, status: "pending", cc: [], created_at: now - 300, updated_at: now - 300, review_url: "https://mailly.site/r/secret" },
@@ -42,9 +52,12 @@ export function fixtureData() {
   return { messages, drafts, sent: [], replies: [], readState: [], waitQueue: [] };
 }
 
-function threadsOf(data) {
+function threadsOf(data, folder = "inbox", addressId) {
+  const address = addressId === "a2" ? "sales@example.com" : addressId === "a1" ? "me@example.com" : null;
   const byThread = new Map();
   for (const m of data.messages) {
+    if ((m.folder || "inbox") !== folder) continue;
+    if (address && m.to_address !== address && m.from_address !== address) continue;
     if (!byThread.has(m.thread_id)) byThread.set(m.thread_id, []);
     byThread.get(m.thread_id).push(m);
   }
@@ -60,7 +73,7 @@ function threadsOf(data) {
   }).sort((a, b) => b.last_received_at - a.last_received_at);
 }
 
-const strip = ({ markdown, ...m }) => m;
+const strip = ({ markdown, html, ...m }) => m;
 
 export function startMockApi({ data = fixtureData(), token = "test-key", port = 0, failNext = {} } = {}) {
   const log = [];
@@ -84,19 +97,22 @@ export function startMockApi({ data = fixtureData(), token = "test-key", port = 
     }
     let m;
     if (path === "/me") return send(200, { success: true, email: "me@example.com", credential_type: "api_key", scopes: ["mail:read", "mail:draft", "mail:send", "workspace:manage"] });
-    if (path === "/inbox/addresses") return send(200, { success: true, addresses: [{ id: "a1", address: "me@example.com" }], domains: [] });
+    if (path === "/inbox/addresses") return send(200, { success: true, addresses: [{ id: "a1", address: "me@example.com" }, { id: "a2", address: "sales@example.com" }], domains: [] });
     if (path === "/inbox/threads") {
       const q = (url.searchParams.get("q") || "").toLowerCase();
-      const list = threadsOf(data).filter((t) => !q || JSON.stringify(t.latest_message).toLowerCase().includes(q));
-      return send(200, { success: true, threads: list, cursor: null });
+      const matching = threadsOf(data, url.searchParams.get("folder") || "inbox", url.searchParams.get("address_id")).filter((t) => !q || JSON.stringify(t.latest_message).toLowerCase().includes(q));
+      const list = url.searchParams.get("unread") === "true" ? matching.filter((t) => t.unread_count > 0) : matching;
+      return send(200, { success: true, threads: list, cursor: null, ...(url.searchParams.get("cursor") ? {} : { unread_threads: matching.filter((t) => t.unread_count > 0).length }) });
     }
     if ((m = /^\/inbox\/threads\/([^/]+)$/.exec(path))) {
-      const list = data.messages.filter((x) => x.thread_id === m[1]).sort((a, b) => a.received_at - b.received_at);
+      const folder = url.searchParams.get("folder") || "inbox";
+      const list = data.messages.filter((x) => x.thread_id === m[1] && (x.folder || "inbox") === folder).sort((a, b) => a.received_at - b.received_at);
       return list.length ? send(200, { success: true, thread_id: m[1], messages: list.map(strip) }) : send(404, { success: false, error: "Thread not found" });
     }
     if ((m = /^\/inbox\/threads\/([^/]+)\/read-state$/.exec(path)) && req.method === "PATCH") {
-      for (const x of data.messages) if (x.thread_id === m[1] && x.direction === "inbound") x.is_read = body.is_read ? 1 : 0;
-      data.readState.push({ thread: m[1], is_read: body.is_read });
+      const folder = body.folder || "inbox";
+      for (const x of data.messages) if (x.thread_id === m[1] && x.direction === "inbound" && (x.folder || "inbox") === folder) x.is_read = body.is_read ? 1 : 0;
+      data.readState.push({ thread: m[1], is_read: body.is_read, folder });
       return send(200, { success: true });
     }
     if ((m = /^\/inbox\/messages\/([^/]+)\/content$/.exec(path))) {
@@ -104,7 +120,10 @@ export function startMockApi({ data = fixtureData(), token = "test-key", port = 
       if (!msg) return send(404, { success: false, error: "Email not found" });
       let md = msg.markdown;
       if (url.searchParams.get("strip_quotes") === "true") md = md.split("\n").filter((l) => !l.startsWith(">")).join("\n");
-      return send(200, { success: true, content: { markdown: md } });
+      if (url.searchParams.get("format") === "markdown") return send(200, { success: true, content: { markdown: md } });
+      let html = msg.html ?? null;
+      if (html && url.searchParams.get("strip_quotes") === "true") html = html.replace(/<blockquote>[^]*?<\/blockquote>/g, "");
+      return send(200, { success: true, content: { text: msg.text_body, html } });
     }
     if (path === "/inbox/messages/wait") {
       const timeout = Number(url.searchParams.get("timeout") || 25);

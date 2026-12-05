@@ -1,4 +1,4 @@
--- mailly-tui in Rex: your Mailly inbox in a pane beside your agents.
+-- mailly-tui in Rex: your Mailly inbox in a pane below your agents.
 --
 -- `mly rex install` loads this from Rex's config (init.lua):
 --
@@ -10,6 +10,8 @@
 -- setup options:
 --   bin   the command that runs mailly-tui, as a list
 --   keys  { open = "cmd+shift+m", tab = "...", drafts = "...", thread = "..." }; none by default
+--   split "below" (default) or "right": where Mailly: Open Inbox puts the pane. Below keeps the
+--         window's full width, so the list and the mail fit side by side (mly needs 100 columns).
 
 local M = {}
 
@@ -20,6 +22,7 @@ function M.setup(opts)
   opts = opts or {}
   local bin = opts.bin or { "mly" }
   if type(bin) == "string" then bin = { bin } end
+  local beside = opts.split == "right"
 
   local function argv(...)
     local out = {}
@@ -75,7 +78,7 @@ function M.setup(opts)
   rex.action{
     name = "mailly_open",
     title = "Mailly: Open Inbox",
-    description = "Your Mailly inbox in a pane beside this one, or focus the one already open in this tab.",
+    description = "Your Mailly inbox in a pane below this one, or focus the one already open in this tab.",
     category = "Mailly",
     keywords = "mailly mail email inbox mly reply drafts",
     run = function(ctx)
@@ -88,7 +91,7 @@ function M.setup(opts)
       if ctx.block_id == nil then return open_tab(argv()) end
       local _, err = rex.session.new_split{
         anchor_id = ctx.block_id,
-        direction = "horizontal",
+        direction = beside and "horizontal" or "vertical",
         side = "after",
         focus = true,
         layout = pane(LABEL, argv()),

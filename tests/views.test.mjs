@@ -1,24 +1,25 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { draftRow, messageView, readableBody, threadRow } from "../src/model.js";
+import { draftRow, messageView, threadRow } from "../src/model.js";
+import { cleanText } from "../src/sanitize.js";
 import { cells, palette, PLAIN, strip } from "../src/term.js";
-import { renderScreen } from "../src/views.js";
+import { inboxRows, renderScreen } from "../src/views.js";
 import { fixtureData } from "./fixtures/mock-api.mjs";
 
 function baseState() {
   const data = fixtureData();
   const byThread = new Map();
-  for (const m of data.messages) byThread.set(m.thread_id, [...(byThread.get(m.thread_id) || []), m]);
+  for (const m of data.messages.filter((x) => !x.folder)) byThread.set(m.thread_id, [...(byThread.get(m.thread_id) || []), m]);
   const threads = [...byThread.entries()].map(([id, list]) => threadRow({
     thread_id: id, message_count: list.length, unread_count: list.filter((m) => !m.is_read).length,
     last_received_at: list.at(-1).received_at, latest_message: list.at(-1),
   }));
   const raw = byThread.get("t2");
-  const thread = { id: "t2", raw, messages: raw.map(messageView), bodies: new Map(raw.map((m) => [m.id, readableBody(m.markdown)])) };
+  const thread = { id: "t2", raw, messages: raw.map(messageView), bodies: new Map(raw.map((m) => [m.id, { markdown: cleanText(m.markdown) }])) };
   const drafts = data.drafts.filter((d) => d.status === "pending").map((d) => draftRow(d, new Map(threads.map((t) => [t.id, t]))));
   return {
     signedIn: true, me: { email: "me@example.com" }, canSend: true, canDraft: true,
-    view: "inbox", focus: "list", threads, cursor: null, loading: false, query: "", unreadOnly: false, selected: 1,
+    view: "inbox", focus: "list", threads, cursor: null, loading: false, query: "", box: "inbox", selected: 1,
     thread, threadScroll: 0, showQuotes: false, drafts, draftsLoaded: true, draftSelected: 0, draftScroll: 0,
     draftRoutes: new Map([["d1", { to: "ada@example.com", from: "me@example.com", subject: "Re: Question about the Pro plan" }]]),
     live: "live", toast: null, modal: null, now: Date.now(),
@@ -33,7 +34,8 @@ const VARIANTS = [
   { view: "thread", showQuotes: true, threadScroll: 5 },
   { view: "drafts" },
   { view: "draft" },
-  { unreadOnly: true },
+  { box: "unread" },
+  { box: "spam" },
   { threads: [], loading: true },
   { drafts: [], view: "drafts" },
   { toast: { text: "Sent to ada@example.com.", kind: "ok", until: Infinity } },
@@ -70,11 +72,14 @@ test("hostile mail never puts its own escape sequences on screen", () => {
   }
 });
 
-test("the reader shows the real link target and collapses quotes", () => {
-  const text = renderScreen({ ...baseState(), view: "thread" }, 120, 60, PLAIN).lines.join("\n");
-  assert.match(text, /https:\/\/yourbank\.example\/login <https:\/\/evil\.example\/steal>/);
+test("the reader flags a link whose words name another site, and collapses quotes", () => {
+  const state = { ...baseState(), view: "thread" };
+  const text = renderScreen(state, 120, 60, PLAIN).lines.join("\n");
+  assert.match(text, /https:\/\/yourbank\.example\/login\[1\] \(goes to evil\.example\)/);
+  assert.equal(state.threadLinks.list[0], "https://evil.example/steal", "o and a click show the real address");
   assert.doesNotMatch(text, /earlier quoted line/);
-  const shown = renderScreen({ ...baseState(), view: "thread", showQuotes: true, thread: { ...baseState().thread, bodies: new Map([["m2", "> earlier quoted line"]]) } }, 120, 60, PLAIN).lines.join("\n");
+  assert.match(text, /… 2 quoted lines/);
+  const shown = renderScreen({ ...baseState(), view: "thread", showQuotes: true, thread: { ...baseState().thread, bodies: new Map([["m2", { markdown: "> earlier quoted line" }]]) } }, 120, 60, PLAIN).lines.join("\n");
   assert.match(shown, /earlier quoted line/);
 });
 
@@ -89,4 +94,77 @@ test("mouse rows map to list items", () => {
   const { hits } = renderScreen(baseState(), 80, 24, PLAIN);
   assert.equal(hits[0].y, 2);
   assert.deepEqual(hits.map((h) => h.index), [0, 1, 2]);
+});
+
+test("a list scrolled with the wheel stays put and keeps its selection", () => {
+  const state = baseState();
+  const many = Array.from({ length: 40 }, (_, i) => ({ ...state.threads[0], id: `t${i}`, subject: `Subject ${i}` }));
+  const s = { ...state, threads: many, selected: 0, listTop: 20 };
+  const { lines, hits } = renderScreen(s, 80, 12, PLAIN);
+  assert.equal(hits[0].index, 20);
+  assert.ok(!lines.join("\n").includes("Subject 0 "));
+  assert.equal(s.selected, 0);
+  assert.deepEqual(s.listViews.inbox, { start: 20, max: 31 });
+  renderScreen({ ...s, listTop: 99 }, 80, 12, PLAIN);
+  const pinned = { ...s, listTop: 99 };
+  renderScreen(pinned, 80, 12, PLAIN);
+  assert.equal(pinned.listViews.inbox.start, 31, "clamped to the end");
+});
+
+test("the selected conversation stays marked while the mail beside it has the keys", () => {
+  const colors = palette(true);
+  const rowOf = (focus) => renderScreen({ ...baseState(), focus }, 140, 30, colors).lines.find((l) => strip(l).includes("Mallory"));
+  assert.match(rowOf("list"), /\x1b\[48;2;27;42;61m/);
+  assert.match(rowOf("reader"), /\x1b\[48;2;38;42;50m/);
+});
+
+test("a message's sender sits on a shaded card and its text is indented under it; nothing shows before the body", () => {
+  const colors = palette(true);
+  const s = { ...baseState(), focus: "reader" };
+  const lines = renderScreen(s, 140, 30, colors).lines;
+  assert.ok(lines.some((l) => /\x1b\[48;2;24;29;37m/.test(l) && strip(l).includes("Mallory")), "card");
+  assert.match(lines[0], /\x1b\[48;2;33;38;46m/, "top bar");
+  assert.match(lines.at(-1), /\x1b\[48;2;33;38;46m/, "hint bar");
+  const loading = renderScreen({ ...s, thread: { ...s.thread, bodies: new Map() } }, 140, 30, PLAIN).lines.join("\n");
+  assert.doesNotMatch(loading, /Pay now/);
+  assert.match(loading, /│ {3}Loading…/);
+});
+
+test("the tabs are the lists, counted, and know where they are on screen", () => {
+  const s = { ...baseState(), drafts: [{}, {}], unreadCount: 2, unreadMore: true };
+  const lines = renderScreen(s, 140, 30, PLAIN).lines;
+  assert.match(lines[1], /1 Inbox {3}2 Unread 2\+ {3}3 Drafts 2 {3}4 Spam/);
+  assert.match(lines[1], /To: all addresses ▾ $/);
+  assert.doesNotMatch(lines[0], /unread|to review/);
+  const spam = s.tabHits.find((h) => h.tab === "spam");
+  assert.equal(lines[1].slice(spam.x0, spam.x1), " 4 Spam ");
+  const picker = s.tabHits.find((h) => h.address);
+  assert.equal(lines[1].slice(picker.x0, picker.x1), "To: all addresses ▾");
+  const narrowed = renderScreen({ ...s, address: { id: "a2", label: "sales@example.com" } }, 140, 30, PLAIN).lines;
+  assert.match(narrowed[1], /To: sales@example\.com ▾/);
+});
+
+test("mail held as spam says so on its card", () => {
+  const raw = [{ ...fixtureData().messages.find((m) => m.id === "m5") }];
+  const s = { ...baseState(), box: "spam", focus: "reader", thread: { id: "t5", raw, messages: raw.map(messageView), bodies: new Map([["m5", { text: "Claim it now" }]]) } };
+  const text = renderScreen(s, 140, 30, PLAIN).lines.join("\n");
+  assert.match(text, /Held as spam: Failed SPF and DMARC\. Release it in Mailly to reply\./);
+});
+
+test("Unread from Mailly is shown as it came; from an older server it's filtered here", () => {
+  const s = { ...baseState(), box: "unread" };
+  const read = s.threads.filter((t) => !t.unread).length;
+  assert.ok(read > 0);
+  assert.equal(inboxRows({ ...s, serverUnread: true }).length, s.threads.length);
+  assert.equal(inboxRows({ ...s, serverUnread: false }).length, s.threads.length - read);
+});
+
+test("links in the reader are clickable where they are on screen", () => {
+  const raw = [{ ...fixtureData().messages.find((m) => m.id === "m1") }];
+  const s = { ...baseState(), focus: "reader", thread: { id: "t1", raw, messages: raw.map(messageView), bodies: new Map([["m1", { markdown: raw[0].markdown }]]) } };
+  const { lines } = renderScreen(s, 140, 30, PLAIN);
+  assert.equal(s.linkHits.length, 1);
+  for (const h of s.linkHits) assert.equal(lines[h.y].slice(h.x0, h.x1), "our pricing[1]");
+  assert.doesNotMatch(lines.join("\n"), /example\.com\/pricing|Links \(/, "no list of addresses under the mail");
+  assert.equal(s.threadLinks.list[s.linkHits[0].n - 1], "https://example.com/pricing");
 });

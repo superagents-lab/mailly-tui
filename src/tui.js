@@ -3,7 +3,7 @@
 // that shows exactly what goes out and to whom.
 import { randomUUID } from "node:crypto";
 import { ApiError, MaillyClient } from "./api.js";
-import { AuthError, login, Session } from "./auth.js";
+import { AuthError, login, openBrowser, Session } from "./auth.js";
 import { register, watchCommands } from "./control.js";
 import { editText } from "./editor.js";
 import {
@@ -13,7 +13,9 @@ import {
 import { clipboardSequence, inRex, otherPanes, typeInto } from "./rex.js";
 import { cleanLine, cleanText } from "./sanitize.js";
 import { palette, screenFrame } from "./term.js";
-import { inboxRows, renderScreen, WIDE } from "./views.js";
+import { htmlToMarkdown } from "./html.js";
+import { hostOf } from "./markdown.js";
+import { inboxRows, renderScreen, TABS, WIDE } from "./views.js";
 
 const out = (text) => process.stdout.write(text);
 const DRAFT_POLL_MS = 15_000;
@@ -38,8 +40,9 @@ export function parseKeys(data) {
     if (click) {
       const btn = Number(click[1]);
       if (click[4] === "M" && btn === 0) found.push({ name: "click", x: Number(click[2]) - 1, y: Number(click[3]) - 1 });
-      else if (click[4] === "M" && btn === 64) found.push({ name: "wheel-up" });
-      else if (click[4] === "M" && btn === 65) found.push({ name: "wheel-down" });
+      else if (click[4] === "M" && (btn === 64 || btn === 65)) {
+        found.push({ name: btn === 64 ? "wheel-up" : "wheel-down", x: Number(click[2]) - 1, y: Number(click[3]) - 1 });
+      }
       rest = rest.slice(click[0].length);
       continue;
     }
@@ -147,7 +150,12 @@ export async function runTui(options = {}) {
     loading: true,
     loadingMore: false,
     query: "",
-    unreadOnly: false,
+    box: "inbox", // inbox | unread | spam: which list the inbox view shows
+    address: null, // { id, label } when the lists are narrowed to one receiving address
+    readHere: new Set(), // read while the Unread list was open; they stay listed until you leave it
+    unreadCount: 0,
+    unreadMore: false, // the count is a lower bound (counted here, more pages to go)
+    serverUnread: false, // Mailly filters unread and counts it; older servers don't, so mly does
     selected: 0,
     thread: null,
     threadScroll: 0,
@@ -200,18 +208,40 @@ export async function runTui(options = {}) {
   // ---- loading -----------------------------------------------------------
   const rows = () => inboxRows(state);
   const selectedThread = () => rows()[state.selected] || null;
+  const folder = () => (state.box === "spam" ? "quarantine" : "inbox");
 
+  let listGeneration = 0;
+  let unreadPages = 0;
   async function loadThreads({ more = false } = {}) {
     if (more && (!state.cursor || state.loadingMore)) return;
     const keepId = selectedThread()?.id;
+    const generation = more ? listGeneration : ++listGeneration;
     if (more) state.loadingMore = true;
-    else state.loading = true;
+    else {
+      state.loading = true;
+      unreadPages = 0;
+    }
     draw();
     try {
-      const res = await api.threads({ cursor: more ? state.cursor : undefined, q: state.query || undefined });
+      const res = await api.threads({
+        cursor: more ? state.cursor : undefined, q: state.query || undefined, folder: folder(), addressId: state.address?.id,
+        unread: state.box === "unread",
+      });
+      // A list switched (tab, address, search) while this page was on its way: drop it.
+      if (generation !== listGeneration) return;
       const list = res.threads.map(threadRow);
       state.threads = more ? [...state.threads, ...list.filter((t) => !state.threads.some((x) => x.id === t.id))] : list;
       state.cursor = res.cursor;
+      if (!more) state.serverUnread = typeof res.unread_threads === "number";
+      if (folder() === "inbox") {
+        if (state.serverUnread && !more) {
+          state.unreadCount = res.unread_threads;
+          state.unreadMore = false;
+        } else if (!state.serverUnread && !state.query) {
+          state.unreadCount = state.threads.filter((t) => t.unread).length;
+          state.unreadMore = Boolean(state.cursor);
+        }
+      }
       if (!more && keepId) {
         const idx = rows().findIndex((t) => t.id === keepId);
         state.selected = idx >= 0 ? idx : Math.min(state.selected, Math.max(0, rows().length - 1));
@@ -220,19 +250,106 @@ export async function runTui(options = {}) {
     } catch (err) {
       fail(err);
     } finally {
-      state.loading = false;
-      state.loadingMore = false;
+      if (generation === listGeneration) {
+        state.loading = false;
+        state.loadingMore = false;
+      }
       draw();
+    }
+    if (generation !== listGeneration) return;
+    // Without Mailly's unread filter, Unread is the inbox filtered here: fetch more pages until it
+    // fills the screen.
+    if (!state.serverUnread && state.box === "unread" && state.cursor && rows().length < screen.height && unreadPages < 10) {
+      unreadPages++;
+      return loadThreads({ more: true });
     }
     if (!more && state.view === "inbox" && screen.width >= WIDE) previewSelected();
   }
 
+  /** Shows another list: a tab (inbox, unread, spam), keeping the address and search. */
+  function switchBox(box) {
+    state.view = "inbox";
+    state.focus = "list";
+    if (state.box === box) return draw();
+    // Spam is another folder, and Mailly lists Unread itself (older servers: filtered here).
+    const reload = (box === "spam") !== (state.box === "spam") || state.serverUnread;
+    state.box = box;
+    state.readHere = new Set();
+    state.selected = 0;
+    state.listTop = null;
+    state.threadScroll = 0;
+    if (reload) {
+      state.threads = [];
+      state.cursor = null;
+      state.thread = null;
+      loadThreads();
+    } else {
+      if (box === "unread" && state.cursor && rows().length < screen.height) {
+        unreadPages = 0;
+        loadThreads({ more: true });
+      }
+      previewSelected();
+    }
+    draw();
+  }
+
+  function showTab(id) {
+    if (id === "drafts") {
+      state.view = "drafts";
+      loadDrafts();
+      return draw();
+    }
+    return switchBox(id);
+  }
+
+  /** `i` or a click on "To: … ▾": narrow every list to mail sent to one of your addresses. */
+  async function chooseAddress() {
+    let list;
+    try {
+      list = (await api.addresses()).addresses || [];
+    } catch (err) {
+      return fail(err);
+    }
+    const options = [{ label: "All addresses", address: null }, ...list.map((a) => ({ label: cleanLine(a.address), address: { id: a.id, label: cleanLine(a.address) } }))];
+    state.modal = {
+      type: "choice",
+      title: "Show mail sent to",
+      options,
+      selected: Math.max(0, options.findIndex((o) => (o.address?.id ?? null) === (state.address?.id ?? null))),
+      hint: "↑↓ choose · Enter show · Esc cancel",
+      onKey: (key) => {
+        const m = state.modal;
+        if (key.name === "escape") state.modal = null;
+        else if (key.name === "up" || key.text === "k") m.selected = Math.max(0, m.selected - 1);
+        else if (key.name === "down" || key.text === "j") m.selected = Math.min(m.options.length - 1, m.selected + 1);
+        else if (key.name === "enter") {
+          state.modal = null;
+          state.address = m.options[m.selected].address;
+          state.view = "inbox";
+          state.focus = "list";
+          state.selected = 0;
+          state.listTop = null;
+          state.thread = null;
+          state.threads = [];
+          state.readHere = new Set();
+          loadThreads();
+        }
+        draw();
+      },
+    };
+    draw();
+  }
+
   async function fetchThread(threadId, { fresh = false } = {}) {
-    if (!fresh && threadCache.has(threadId)) return threadCache.get(threadId);
-    const res = await api.thread(threadId);
-    threadCache.set(threadId, res.messages);
+    const key = `${folder()}:${threadId}`;
+    if (!fresh && threadCache.has(key)) return threadCache.get(key);
+    const res = await api.thread(threadId, { folder: folder() });
+    threadCache.set(key, res.messages);
     return res.messages;
   }
+  const forgetThread = (threadId) => {
+    for (const f of ["inbox", "quarantine"]) threadCache.delete(`${f}:${threadId}`);
+  };
 
   let bodyGeneration = 0;
   async function loadBodies(thread) {
@@ -245,10 +362,12 @@ export async function runTui(options = {}) {
       await Promise.all(todo.slice(i, i + 4).map(async (m) => {
         try {
           const res = await api.content(m.id, { stripQuotes: !full });
-          const md = res.content?.markdown;
-          cache.set(m.id, md && md.trim() ? readableBody(md) : cleanText(m.text_body || m.snippet || ""));
+          // HTML is laid out here (html.js); mail without it is shown as the text it is.
+          const md = htmlToMarkdown(res.content?.html);
+          const text = res.content?.text;
+          cache.set(m.id, md ? { markdown: md } : { text: cleanText(text && text.trim() ? text : m.text_body || m.snippet || "") });
         } catch {
-          cache.set(m.id, cleanText(m.text_body || m.snippet || ""));
+          cache.set(m.id, { text: cleanText(m.text_body || m.snippet || "") });
         }
       }));
       if (generation !== bodyGeneration || state.thread !== thread) return;
@@ -290,11 +409,16 @@ export async function runTui(options = {}) {
   }
 
   let previewTimer = null;
-  function previewSelected() {
+  /**
+   * Shows the selected conversation beside the list. When you moved to it yourself (`markRead`), it
+   * is marked read once it has been on screen for AUTO_READ_MS, like a mail app's reading pane;
+   * moving on before then leaves it unread.
+   */
+  function previewSelected({ markRead = false } = {}) {
     clearTimeout(previewTimer);
     const t = selectedThread();
     if (!t || state.thread?.id === t.id) return;
-    previewTimer = setTimeout(() => openThread(t.id), 150);
+    previewTimer = setTimeout(() => openThread(t.id, { markRead }), 150);
   }
 
   async function setRead(threadId, isRead, { quiet = false } = {}) {
@@ -303,11 +427,15 @@ export async function runTui(options = {}) {
       return;
     }
     try {
-      await api.setThreadRead(threadId, isRead);
+      await api.setThreadRead(threadId, isRead, { folder: folder() });
       const row = state.threads.find((t) => t.id === threadId);
-      if (row) row.unread = isRead ? 0 : Math.max(1, row.unread);
+      if (row) {
+        if (isRead && row.unread && state.box === "unread") state.readHere.add(threadId);
+        if (folder() === "inbox" && Boolean(row.unread) === isRead) state.unreadCount = Math.max(0, state.unreadCount + (isRead ? -1 : 1));
+        row.unread = isRead ? 0 : Math.max(1, row.unread);
+      }
       for (const m of state.thread?.id === threadId ? state.thread.messages || [] : []) if (!m.outbound) m.unread = !isRead;
-      threadCache.delete(threadId);
+      forgetThread(threadId);
       if (!quiet) toast(isRead ? "Marked read" : "Marked unread", "ok", 2500);
       draw();
     } catch (err) {
@@ -373,7 +501,7 @@ export async function runTui(options = {}) {
         }
         backoff = 2000;
         if (res.messages?.length) {
-          for (const m of res.messages) threadCache.delete(m.thread_id);
+          for (const m of res.messages) forgetThread(m.thread_id);
           const latest = res.messages[res.messages.length - 1];
           toast(`New mail from ${cleanLine(latest.from_name) || cleanLine(latest.from_address)}: ${cleanLine(latest.subject)}`, "info");
           await loadThreads();
@@ -485,7 +613,7 @@ export async function runTui(options = {}) {
       state.modal = null;
       toast(`Sent to ${pending.kind === "new" ? pending.to.join(", ") : pending.route.to}.`, "ok");
       if (pending.threadId) {
-        threadCache.delete(pending.threadId);
+        forgetThread(pending.threadId);
         if (state.thread?.id === pending.threadId) openThread(pending.threadId, { fresh: true });
       }
       if (pending.kind === "draft") {
@@ -527,7 +655,8 @@ export async function runTui(options = {}) {
     if (!thread?.raw?.length) return toast("Open a conversation first.", "info", 2500);
     const anchor = replyAnchor(thread.raw);
     const route = replyRoute(anchor);
-    const quoted = thread.bodies?.get(anchor.id) ?? cleanText(anchor.text_body || anchor.snippet || "");
+    const body = thread.bodies?.get(anchor.id);
+    const quoted = body?.markdown != null ? readableBody(body.markdown) : body?.text ?? cleanText(anchor.text_body || anchor.snippet || "");
     const source = withEditor(previous ?? replyTemplate({ route, quoted }), "reply.txt");
     if (source == null) return toast("The editor exited with an error. Nothing was sent.", "error");
     const parsed = parseReply(source);
@@ -662,6 +791,61 @@ export async function runTui(options = {}) {
   }
 
   // ---- search --------------------------------------------------------------
+  // ---- links ------------------------------------------------------------------
+  /** `o`: pick a link by its footnote number, see where it really goes, then open or copy it. */
+  function openLink() {
+    const list = state.threadLinks?.list || [];
+    if (!list.length) return toast("No links in this conversation.", "info", 2500);
+    if (list.length === 1) return confirmLink(list[0], 1);
+    state.modal = {
+      type: "input",
+      title: "Open a link",
+      label: `Link number (1–${list.length})`,
+      value: "",
+      hint: "Enter choose · Esc cancel",
+      onKey: (key) => {
+        const m = state.modal;
+        if (key.name === "escape") state.modal = null;
+        else if (key.name === "enter") {
+          const n = Number(m.value);
+          if (Number.isInteger(n) && n >= 1 && n <= list.length) return confirmLink(list[n - 1], n);
+          m.label = `Link number (1–${list.length}). There's no link ${m.value || "with no number"}.`;
+        } else if (key.name === "backspace") m.value = m.value.slice(0, -1);
+        else if (key.name === "text" && /^\d$/.test(key.text) && m.value.length < 4) m.value += key.text;
+        draw();
+      },
+    };
+    draw();
+  }
+
+  function confirmLink(url, n) {
+    const safe = /^(https?|mailto):/i.test(url);
+    const host = hostOf(url);
+    const lines = [];
+    if (host) lines.push({ label: "Site:", value: host });
+    lines.push({ label: "Address:", value: url });
+    if (!safe) lines.push("", "mly only opens web and mailto links. You can copy this one.");
+    state.modal = {
+      type: "confirm",
+      title: `Link ${n}`,
+      lines,
+      hint: `${safe ? "Enter open · " : ""}c copy · Esc cancel`,
+      onKey: (key) => {
+        if (key.name === "escape" || (key.name === "text" && key.text === "q")) state.modal = null;
+        else if (key.name === "text" && key.text === "c") {
+          state.modal = null;
+          out(clipboardSequence(url));
+          toast("Link copied.", "ok", 2500);
+        } else if (key.name === "enter" && safe) {
+          state.modal = null;
+          toast(openBrowser(url) ? `Opened ${host || "the link"} in your browser.` : "Couldn't open a browser. Press c to copy instead.", "info", 3000);
+        }
+        draw();
+      },
+    };
+    draw();
+  }
+
   function startSearch() {
     state.modal = {
       type: "input",
@@ -676,6 +860,7 @@ export async function runTui(options = {}) {
           state.modal = null;
           state.query = m.value.trim();
           state.selected = 0;
+          state.listTop = null;
           state.view = "inbox";
           state.focus = "list";
           loadThreads();
@@ -693,10 +878,11 @@ export async function runTui(options = {}) {
     const list = rows();
     if (!list.length) return;
     state.selected = Math.max(0, Math.min(list.length - 1, state.selected + delta));
+    state.listTop = null;
     if (state.selected >= list.length - 5) loadThreads({ more: true });
     if (screen.width >= WIDE) {
       state.threadScroll = 0;
-      previewSelected();
+      previewSelected({ markRead: true });
     }
     draw();
   }
@@ -724,12 +910,11 @@ export async function runTui(options = {}) {
     else if (state.view === "thread") state.view = "inbox";
     else if (state.view === "draft") state.view = "drafts";
     else if (state.view === "drafts") state.view = "inbox";
-    else if (state.view === "inbox" && (state.query || state.unreadOnly)) {
+    else if (state.view === "inbox" && state.query) {
       state.query = "";
-      state.unreadOnly = false;
       state.selected = 0;
       loadThreads();
-    }
+    } else if (state.view === "inbox" && state.box !== "inbox") return switchBox("inbox");
     draw();
   }
 
@@ -740,13 +925,44 @@ export async function runTui(options = {}) {
 
   const page = () => Math.max(1, screen.height - 5);
 
+  /** Scrolls a list's view without moving its selection. */
+  function scrollList(name, delta) {
+    const v = state.listViews?.[name];
+    if (!v) return;
+    const top = Math.max(0, Math.min(v.max, v.start + delta));
+    if (name === "inbox") {
+      state.listTop = top;
+      if (top >= v.max - 2) loadThreads({ more: true });
+    } else state.draftListTop = top;
+    draw();
+  }
+
+  /**
+   * The list row under a click. Only clicks on the list itself count: a click in the mail beside it
+   * never selects or opens another mail, even on the same screen row.
+   */
+  function listHit(key) {
+    if (key.x == null || key.x >= state.splitAt) return null;
+    return state.hits.find((h) => h.y === key.y) ?? null;
+  }
+
+  function wheel(key) {
+    const delta = key.name === "wheel-up" ? -3 : 3;
+    const overList = key.x == null || key.x < state.splitAt;
+    if (state.view === "inbox") return overList ? scrollList("inbox", delta) : scrollReader(delta);
+    if (state.view === "thread") return scrollReader(delta);
+    if (state.view === "drafts") return overList ? scrollList("drafts", delta) : scrollDraft(delta);
+    if (state.view === "draft") return scrollDraft(delta);
+  }
+
   function handleKey(key) {
     if (key.name === "interrupt") return quit();
     if (state.modal) return state.modal.onKey?.(key);
 
     if (!state.signedIn) {
       if (key.name === "text" && key.text === "q") return quit();
-      if (key.name === "text" && key.text === "l" && state.signIn?.status !== "waiting") {
+      const start = key.name === "enter" || (key.name === "text" && key.text === "l");
+      if (start && state.signIn?.status !== "waiting") {
         state.signIn = { status: "waiting", url: "" };
         draw();
         login({ apiUrl: session.apiUrl, log: (line) => {
@@ -767,6 +983,7 @@ export async function runTui(options = {}) {
     }
 
     const t = key.name === "text" ? key.text : null;
+    if (key.name === "wheel-up" || key.name === "wheel-down") return wheel(key);
     const inReader = state.view === "thread" || (state.view === "inbox" && state.focus === "reader");
     const inDraft = state.view === "draft" || (state.view === "drafts" && screen.width >= WIDE);
 
@@ -776,13 +993,21 @@ export async function runTui(options = {}) {
       return goBack();
     }
     if (key.name === "escape") return goBack();
-    if (t === "1") { state.view = "inbox"; state.focus = "list"; return draw(); }
-    if (t === "2") {
-      if (!state.thread && selectedThread()) openThread(selectedThread().id, { markRead: true });
-      if (screen.width >= WIDE) { state.view = "inbox"; state.focus = "reader"; } else state.view = "thread";
-      return draw();
+    const tab = TABS.find((x) => x.key === t);
+    if (tab) return showTab(tab.id);
+    if (key.name === "click") {
+      const hit = state.tabHits?.find((h) => h.y === key.y && key.x >= h.x0 && key.x < h.x1);
+      if (hit?.tab) return showTab(hit.tab);
+      if (hit?.address) return chooseAddress();
+      // A link in the mail: the same check as `o`, showing where it really goes before it opens.
+      const link = state.linkHits?.find((h) => h.y === key.y && key.x >= h.x0 && key.x < h.x1);
+      const url = link && state.threadLinks?.list[link.n - 1];
+      if (url) {
+        if (state.view === "inbox") state.focus = "reader";
+        return confirmLink(url, link.n);
+      }
     }
-    if (t === "3") { state.view = "drafts"; loadDrafts(); return draw(); }
+    if (t === "i") return chooseAddress();
     if (t === "/") return startSearch();
     if (t === "c") return writeNew();
     if (t === "t") { colors = palette(!colors.dark); return draw(); }
@@ -795,18 +1020,20 @@ export async function runTui(options = {}) {
     }
 
     if (state.view === "drafts" || state.view === "draft") {
-      if (state.view === "drafts" && (key.name === "up" || t === "k" || key.name === "wheel-up")) {
+      if (state.view === "drafts" && (key.name === "up" || t === "k")) {
         state.draftSelected = Math.max(0, state.draftSelected - 1);
+        state.draftListTop = null;
         state.draftScroll = 0;
         return draw();
       }
-      if (state.view === "drafts" && (key.name === "down" || t === "j" || key.name === "wheel-down")) {
+      if (state.view === "drafts" && (key.name === "down" || t === "j")) {
         state.draftSelected = Math.min(Math.max(0, state.drafts.length - 1), state.draftSelected + 1);
+        state.draftListTop = null;
         state.draftScroll = 0;
         return draw();
       }
-      if (state.view === "draft" && (key.name === "up" || t === "k" || key.name === "wheel-up")) return scrollDraft(-1);
-      if (state.view === "draft" && (key.name === "down" || t === "j" || key.name === "wheel-down")) return scrollDraft(1);
+      if (state.view === "draft" && (key.name === "up" || t === "k")) return scrollDraft(-1);
+      if (state.view === "draft" && (key.name === "down" || t === "j")) return scrollDraft(1);
       if (inDraft && key.name === "pageup") return scrollDraft(-page());
       if (inDraft && (key.name === "pagedown" || t === " ")) return scrollDraft(page());
       if (state.view === "drafts" && key.name === "enter" && currentDraft()) {
@@ -817,56 +1044,53 @@ export async function runTui(options = {}) {
       if (t === "e") return editDraft();
       if (t === "x") return discardDraft();
       if (key.name === "click") {
-        const hit = state.hits.find((h) => h.y === key.y);
+        const hit = listHit(key);
         if (hit) { state.draftSelected = hit.index; state.draftScroll = 0; draw(); }
       }
       return;
     }
 
     if (inReader) {
-      if (key.name === "up" || t === "k" || key.name === "wheel-up") return scrollReader(key.name === "wheel-up" ? -3 : -1);
-      if (key.name === "down" || t === "j" || key.name === "wheel-down") return scrollReader(key.name === "wheel-down" ? 3 : 1);
+      if (key.name === "up" || t === "k") return scrollReader(-1);
+      if (key.name === "down" || t === "j") return scrollReader(1);
       if (key.name === "pageup") return scrollReader(-page());
       if (key.name === "pagedown" || t === " ") return scrollReader(page());
       if (key.name === "home" || t === "g") return scrollReader(-Infinity);
       if (key.name === "end" || t === "G") return scrollReader(Infinity);
       if (key.name === "click" && state.view === "inbox") {
-        const hit = state.hits.find((h) => h.y === key.y);
-        if (hit && key.x < Math.max(40, Math.floor(screen.width * 0.42))) {
+        const hit = listHit(key);
+        if (hit) {
           state.focus = "list";
           state.selected = hit.index;
-          previewSelected();
+          previewSelected({ markRead: true });
           return draw();
         }
       }
     } else if (state.view === "inbox") {
-      if (key.name === "up" || t === "k" || key.name === "wheel-up") return moveSelection(-1);
-      if (key.name === "down" || t === "j" || key.name === "wheel-down") return moveSelection(1);
+      if (key.name === "up" || t === "k") return moveSelection(-1);
+      if (key.name === "down" || t === "j") return moveSelection(1);
       if (key.name === "pageup") return moveSelection(-page());
       if (key.name === "pagedown") return moveSelection(page());
       if (key.name === "home" || t === "g") return moveSelection(-Infinity);
       if (key.name === "end" || t === "G") return moveSelection(Infinity);
       if (key.name === "enter" || key.name === "right") return openSelected();
-      if (t === "u") {
-        state.unreadOnly = !state.unreadOnly;
-        state.selected = 0;
-        previewSelected();
-        return draw();
-      }
+      if (t === "u") return switchBox(state.box === "unread" ? "inbox" : "unread");
       if (key.name === "click") {
-        const hit = state.hits.find((h) => h.y === key.y);
-        if (!hit) {
-          if (screen.width >= WIDE && key.x > Math.max(40, Math.floor(screen.width * 0.42))) { state.focus = "reader"; draw(); }
-          return;
-        }
+        // A click on the open mail is a click on the mail: it moves the keys there, nothing else.
+        if (key.x >= state.splitAt) { state.focus = "reader"; return draw(); }
+        const hit = listHit(key);
+        if (!hit) return;
         if (hit.index === state.selected) return openSelected();
         state.selected = hit.index;
-        previewSelected();
+        previewSelected({ markRead: true });
         return draw();
       }
     }
 
     // Keys that act on the open (or selected) conversation
+    if (state.box === "spam" && (t === "a" || t === "A" || t === "h")) {
+      return toast("This mail is held as spam. Release it in Mailly first if you want to reply.", "info", 5000);
+    }
     if (t === "a" || t === "A") {
       const target = inReader ? state.thread : null;
       if (!target && selectedThread()) {
@@ -875,6 +1099,7 @@ export async function runTui(options = {}) {
       return writeReply(t === "A");
     }
     if (t === "h") return handOff();
+    if (t === "o") return openLink();
     if (t === "m") {
       const id = inReader ? state.thread?.id : selectedThread()?.id;
       const row = state.threads.find((x) => x.id === id);
@@ -893,6 +1118,7 @@ export async function runTui(options = {}) {
   const stopWatching = watchCommands((cmd) => {
     if (!state.signedIn) return;
     state.modal = null;
+    if (state.box === "spam") switchBox("inbox");
     if (screen.width >= WIDE) { state.view = "inbox"; state.focus = "reader"; } else state.view = "thread";
     const idx = rows().findIndex((r) => r.id === cmd.thread_id);
     if (idx >= 0) state.selected = idx;
