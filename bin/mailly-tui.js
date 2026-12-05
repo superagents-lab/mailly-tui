@@ -43,7 +43,7 @@ Environment:
   MAILLY_TUI_HOME          Where the sign-in is kept (default ~/.config/mailly-tui)
   MLY_HANDOFF              What "h" types into your agent's pane; {thread_id} is replaced
 
-Exit codes: 0 ok, 1 error, 2 usage, 3 not signed in, 4 no mly running (open).`);
+Exit codes: 0 ok, 1 error, 2 usage, 3 not signed in, 4 no mailly-tui running (open).`);
 }
 
 function parseArgs(argv) {
@@ -108,7 +108,7 @@ async function drafts(opts) {
     const first = d.text.split("\n").find((l) => l.trim()) || "";
     console.log(`${d.id}  ${d.status}  rev ${d.revision}  ${first.slice(0, 70)}`);
   }
-  console.log("\nRead and send them in mly (press 3).");
+  console.log("\nRead and send them in mailly-tui (run mly, then press 3).");
 }
 
 async function doctor(opts) {
@@ -166,7 +166,7 @@ async function main() {
       const id = rest[0];
       if (!id) throw new UsageError("Usage: mly open <thread_id>");
       if (!runningCount()) {
-        console.error("No mly is running. Start one with `mly --thread " + id + "`.");
+        console.error("mailly-tui isn't running. Start it with `mly --thread " + id + "`.");
         process.exitCode = EXIT.notRunning;
         return;
       }

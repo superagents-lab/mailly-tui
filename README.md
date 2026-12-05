@@ -61,11 +61,11 @@ A conversation you open, or select so it shows beside the list, is marked read a
 
 Replies and new mail are written in your editor (`$VISUAL`, then `$EDITOR`, then `vi`). The file is a plain-text template: fill in the body (and Cc, or To and Subject for new mail), save and quit. An empty body cancels.
 
-Before anything is sent, mly shows exactly what will go out and to whom. `Enter` sends it, `e` goes back to the editor, `Esc` cancels. Nothing is ever sent without that `Enter`.
+Before anything is sent, mailly-tui shows exactly what will go out and to whom. `Enter` sends it, `e` goes back to the editor, `Esc` cancels. Nothing is ever sent without that `Enter`.
 
-If the connection drops while sending a reply or a draft, `Enter` tries again safely: Mailly never sends it twice. A new email has no such guarantee, so mly asks you to check Sent in Mailly before trying again.
+If the connection drops while sending a reply or a draft, `Enter` tries again safely: Mailly never sends it twice. A new email has no such guarantee, so mailly-tui asks you to check Sent in Mailly before trying again.
 
-A draft is sent exactly as you read it. If an agent (or you, somewhere else) changes the draft after you opened it, Mailly refuses to send the old version and mly shows the new one.
+A draft is sent exactly as you read it. If an agent (or you, somewhere else) changes the draft after you opened it, Mailly refuses to send the old version and mailly-tui shows the new one.
 
 ### Working with agents
 
@@ -84,10 +84,10 @@ Agents (or scripts) can also use these commands. None of them can send mail.
 ```sh
 mly status --json         # unread conversations and drafts waiting
 mly drafts --json         # the drafts waiting for you
-mly open <thread_id>      # show a conversation in the mly that's running
+mly open <thread_id>      # show a conversation in the mailly-tui that's running
 ```
 
-Exit codes: `0` ok, `1` error, `2` usage, `3` not signed in, `4` no mly running (for `open`).
+Exit codes: `0` ok, `1` error, `2` usage, `3` not signed in, `4` no mailly-tui running (for `open`).
 
 ## In Rex
 
@@ -112,12 +112,12 @@ The inbox opens below the focused pane, so it gets the window's full width and s
 
 ## Safety
 
-Mail is written by strangers. mly treats it that way:
+Mail is written by strangers. mailly-tui treats it that way:
 
 - Everything from an email (body, subject, names, addresses, attachment names) is stripped of terminal control sequences before it's shown, so a message can't change your window title, write to your clipboard, fake a link or redraw the screen.
 - HTML mail is turned into text on your machine ([html-to-text](https://www.npmjs.com/package/html-to-text)): no scripts run and no images or other remote content load, so opening a mail doesn't tell the sender. Hidden preheaders and tracking pixels are dropped; tables of data are laid out in columns.
 - Every link is listed with the address it really goes to. When a link's words name one site and it goes to another, the real site is shown in warning colors right after it. `o` shows a link's full address before opening it, and only opens web and mailto links.
-- Mail is never passed to an agent by mly; only the conversation's ID is.
+- Mail is never passed to an agent by mailly-tui; only the conversation's ID is.
 
 ## Options
 
@@ -139,7 +139,7 @@ cd mailly-tui
 npm test
 ```
 
-`node tests/fixtures/mock-api.mjs` starts a fake Mailly API with sample (and deliberately hostile) mail and prints the command to run mly against it.
+`node tests/fixtures/mock-api.mjs` starts a fake Mailly API with sample (and deliberately hostile) mail and prints the command to run mailly-tui against it.
 
 Releases: bump `version` in `package.json` and push to `main`. The Release workflow tests, tags `v<version>`, creates the GitHub Release and publishes to npm through Trusted Publishing.
 
