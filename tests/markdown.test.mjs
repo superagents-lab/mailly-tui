@@ -119,3 +119,9 @@ test("links in table cells keep their place in the columns", () => {
   const [area] = r.areas[2];
   assert.equal(r.lines[2].slice(area.x0, area.x1), "Apple[1]");
 });
+
+test("a link whose words name another site is remembered, for the confirmation", () => {
+  const links = newLinks();
+  bodyLines(parseBody("[https://yourbank.example/login](https://evil.example/x) and [fine](https://ok.example)"), 80, PLAIN, { links });
+  assert.deepEqual([...links.claims], [[1, "yourbank.example"]]);
+});

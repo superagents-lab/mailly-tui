@@ -821,13 +821,17 @@ export async function runTui(options = {}) {
   function confirmLink(url, n) {
     const safe = /^(https?|mailto):/i.test(url);
     const host = hostOf(url);
+    // The link's words named another site than this one: the usual shape of a phishing link.
+    const claimed = state.threadLinks?.claims?.get(n);
     const lines = [];
+    if (claimed) lines.push({ warn: `Careful: the link's text says ${claimed}, but it goes to ${host}.` }, "");
     if (host) lines.push({ label: "Site:", value: host });
     lines.push({ label: "Address:", value: url });
     if (!safe) lines.push("", "mly only opens web and mailto links. You can copy this one.");
     state.modal = {
       type: "confirm",
-      title: `Link ${n}`,
+      title: claimed ? `Link ${n} goes somewhere else` : `Link ${n}`,
+      danger: Boolean(claimed),
       lines,
       hint: `${safe ? "Enter open · " : ""}c copy · Esc cancel`,
       onKey: (key) => {

@@ -168,3 +168,10 @@ test("links in the reader are clickable where they are on screen", () => {
   assert.doesNotMatch(lines.join("\n"), /example\.com\/pricing|Links \(/, "no list of addresses under the mail");
   assert.equal(s.threadLinks.list[s.linkHits[0].n - 1], "https://example.com/pricing");
 });
+
+test("a warning in a confirmation is shown in its own color", () => {
+  const colors = palette(true);
+  const text = renderScreen({ ...baseState(), modal: { type: "confirm", title: "Link 1 goes somewhere else", danger: true, lines: [{ warn: "Careful: the link's text says a.example, but it goes to b.example." }, "", { label: "Site:", value: "b.example" }] } }, 120, 30, colors).lines.join("\n");
+  assert.match(strip(text), /Careful: the link's text says a\.example, but it goes to b\.example\./);
+  assert.match(text, /\x1b\[1;38;2;240;176;74mCareful/);
+});

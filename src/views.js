@@ -267,6 +267,7 @@ function modalBox(modal, width, colors) {
   if (modal.type === "confirm") {
     for (const line of modal.lines || []) {
       if (line === "") body.push("");
+      else if (line?.warn) for (const part of wrap(line.warn, inner)) body.push(colors.warnBold(part));
       else if (typeof line === "object") body.push(...labeled(line.label, line.value, inner));
       else for (const part of wrap(line, inner)) body.push(part);
     }

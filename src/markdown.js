@@ -363,6 +363,7 @@ export function bodyLines(blocks, width, colors, { showQuotes = false, links = n
         if (claimed && host && !sameSite(host, claimed)) {
           add(" ", null);
           add(`(goes to ${host})`, colors.warnBold, n);
+          links.claims?.set(n, claimed);
         }
         i = j;
         continue;
@@ -646,4 +647,5 @@ export function bodyLines(blocks, width, colors, { showQuotes = false, links = n
   return { lines: [...lines], footnotes, areas: lines.areas, used };
 }
 
-export const newLinks = () => ({ list: [], index: new Map() });
+/** Links numbered across a thread; claims: n → the site a link's words name when it goes elsewhere. */
+export const newLinks = () => ({ list: [], index: new Map(), claims: new Map() });
