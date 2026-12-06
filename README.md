@@ -36,7 +36,7 @@ New mail appears as it arrives.
 | Key | Does |
 | --- | --- |
 | `↑` `↓` / `j` `k` | Move, or scroll a conversation |
-| Wheel | Scroll whatever is under the pointer: over the list it moves through it as the arrow keys do |
+| Wheel | Scroll whatever is under the pointer; over the list it scrolls the rows and leaves the selection where it is |
 | `Enter` / click | Open. Only a click on the list selects or opens a conversation; a click in the mail beside it just moves the keys there |
 | `Esc` | Back |
 | `/` | Search senders, recipients and subjects (bodies aren't searched) |

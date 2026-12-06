@@ -8,7 +8,7 @@ import {
 import { layoutBody } from "./body.js";
 import { newLinks } from "./markdown.js";
 import { formatBytes, formatFull, formatWhen } from "./model.js";
-import { Hotspot, KeyScope } from "./parts.js";
+import { Hotspot, KeyScope, Wheel } from "./parts.js";
 import { palette } from "./theme.js";
 
 export const WIDE = 100;
@@ -203,10 +203,16 @@ function list(frame, rect, { id, label, rows, cursor, open, c, onHighlight, onPr
   // An empty list is still drawn, so it keeps the keys while it fills.
   if (!rows.length) empty.forEach((line, i) => drawPieces(frame, rect.x + 2, rect.y + 1 + i, [line], rect.columns - 2));
   const items = rows.map((r) => ({ value: r.id, label: ` ${r.label}` }));
+  let scroll = () => {};
   Listbox.Root(frame, { id, label, items, highlighted: cursor, value: open ?? "", loop: false, onHighlight, onValueChange: onPress }, (root) => {
     Listbox.Content(root, rect, (content) => {
       const index = Math.max(0, rows.findIndex((r) => r.id === cursor));
-      const offset = scrollTo(content.state.offset, index, rect.rows, rows.length);
+      // The wheel scrolls the rows and leaves the highlight where it is; the list follows the
+      // highlight again once it moves.
+      const moved = content.state.followed !== cursor;
+      content.state.followed = cursor;
+      const most = Math.max(0, rows.length - rect.rows);
+      const offset = moved ? scrollTo(content.state.offset, index, rect.rows, rows.length) : Math.max(0, Math.min(most, content.state.offset));
       content.state.offset = offset;
       for (let row = 0; row < rect.rows && offset + row < rows.length; row++) {
         const r = rows[offset + row];
@@ -217,8 +223,11 @@ function list(frame, rect, { id, label, rows, cursor, open, c, onHighlight, onPr
           drawPieces(frame, item.rect.x, item.rect.y, r.pieces, item.rect.columns, base);
         }, items[offset + row]);
       }
+      scroll = (step) => { content.state.offset = Math.max(0, Math.min(most, content.state.offset + step)); };
     });
   });
+  // Drawn over the list, outside it, so a click still reaches the row beneath.
+  Wheel.Root(frame, { id: `${id}-wheel`, label, onWheel: (step) => scroll(step) }, (wheel) => Wheel.Area(wheel, rect, null, { value: "wheel", label }));
 }
 
 /** The first row in view, moving as little as it can to show row `index`. */

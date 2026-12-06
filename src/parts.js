@@ -42,3 +42,24 @@ export const KeyScope = definePrimitive({
     }),
   }),
 });
+
+/**
+ * Takes the mouse wheel over its area, before tui turns it into arrow keys for the part beneath:
+ * `onWheel(1)` for down, `onWheel(-1)` for up. Clicks pass through to the parts beneath.
+ */
+export const Wheel = definePrimitive({
+  name: "wheel",
+  state: none,
+  api: none,
+  slots: (slot, Root) => ({
+    Root,
+    Area: slot("area", {
+      mouse: (key, area) => {
+        const step = { "scroll-down": 1, "scroll-up": -1 }[key.mouse?.action];
+        if (!step) return false;
+        area.props.onWheel?.(step);
+        return true;
+      },
+    }),
+  }),
+});

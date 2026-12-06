@@ -119,6 +119,19 @@ test("a click on a conversation in the list goes to its handler", () => {
   ]);
 });
 
+test("the wheel scrolls the list and leaves the highlight where it is", () => {
+  const { ui, calls } = recorder();
+  const state = baseState();
+  state.threads = Array.from({ length: 30 }, (_, i) => ({ ...state.threads[0], id: `w${i}`, subject: `Wheel subject ${i}` }));
+  state.cursor = "w0";
+  const app = show(state, 80, 14, { ui });
+  const first = app.find("Wheel subject 0");
+  for (let i = 0; i < 3; i++) app.wheel(first.x, first.y, "down");
+  assert.equal(app.find("Wheel subject 0"), null);
+  assert.ok(app.find("Wheel subject 3"));
+  assert.deepEqual(calls.filter(([n]) => n === "highlightThread"), []);
+});
+
 test("letter keys are mly's: the list's typeahead never takes them", () => {
   const { ui, calls } = recorder();
   const app = show(baseState(), 80, 24, { ui });
