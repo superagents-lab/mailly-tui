@@ -12,10 +12,10 @@ const allowIn = (state) => agentAllow({ getState: () => state, keyOf });
 const press = (...args) => ({ ref: "", component: "", label: "", action: "press", args });
 const on = (ref, action, ...args) => ({ ref, component: "", label: "", action, args });
 
-test("an agent can look and move around, never send, discard, edit, reply or hand off", () => {
+test("an agent can look, move, mark read and open the link dialog; never send, discard, edit, reply or hand off", () => {
   const allow = allowIn(signedIn);
-  for (const keys of [["j"], ["k"], ["down", "enter"], ["2"], ["/"], ["escape"], ["z"], ["space"]]) assert.equal(allow(press(...keys)), true, keys.join(" "));
-  for (const keys of [["y"], ["x"], ["e"], ["a"], ["A"], ["c"], ["h"], ["o"], ["m"], ["q"], ["ctrl+c"], ["j", "y"]]) assert.equal(allow(press(...keys)), false, keys.join(" "));
+  for (const keys of [["j"], ["k"], ["down", "enter"], ["2"], ["/"], ["escape"], ["z"], ["space"], ["m"], ["o"]]) assert.equal(allow(press(...keys)), true, keys.join(" "));
+  for (const keys of [["y"], ["x"], ["e"], ["a"], ["A"], ["c"], ["h"], ["q"], ["ctrl+c"], ["j", "y"]]) assert.equal(allow(press(...keys)), false, keys.join(" "));
   assert.equal(allow(on("", "type", "y")), false);
   assert.equal(allow(on("inbox", "select", "t1")), true);
   assert.equal(allow(on("reader", "scrollTo", "5")), true);
@@ -39,6 +39,13 @@ test("in a confirmation an agent can only cancel", () => {
   assert.equal(allow(on("modal", "close")), true);
   const handOff = allowIn({ signedIn: true, modal: { type: "choice", title: "Hand this conversation to…" } });
   assert.equal(handOff(on("modal-choice", "select", "0")), false);
+});
+
+test("an agent can copy a link but not open it", () => {
+  const allow = allowIn({ signedIn: true, modal: { type: "confirm", title: "Link 1", agentKeys: ["c"] } });
+  assert.equal(allow(press("c")), true);
+  assert.equal(allow(press("enter")), false);
+  assert.equal(allow(press("escape")), true);
 });
 
 test("an agent can search and choose an address", () => {

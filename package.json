@@ -1,6 +1,6 @@
 {
   "name": "mailly-tui",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Mailly in your terminal: read mail, reply, and send the drafts your agents write. Works in any terminal, with optional Rex integration",
   "type": "module",
   "license": "MIT",

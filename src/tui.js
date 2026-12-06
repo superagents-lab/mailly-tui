@@ -748,6 +748,7 @@ export async function runTui(options = {}) {
     state.modal = {
       type: "input",
       digits: true,
+      agent: true,
       title: "Open a link",
       label: `Link number (1–${list.length})`,
       value: "",
@@ -780,6 +781,8 @@ export async function runTui(options = {}) {
     state.modal = {
       type: "confirm",
       title: claimed ? `Link ${n} goes somewhere else` : `Link ${n}`,
+      // An agent may copy the link, never open it.
+      agentKeys: ["c"],
       danger: Boolean(claimed),
       lines,
       hint: `${safe ? "Enter open · " : ""}c copy · Esc cancel`,

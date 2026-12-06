@@ -1,17 +1,18 @@
 // What an AI agent may do in a running mly, through tui's agent server (`mly mcp`).
 //
 // An agent can look and move around: switch lists, move through them, open a conversation or a
-// draft, scroll, search, narrow to an address. It can't send, discard, edit, reply, write, open
-// or copy a link, hand a conversation to another pane, change read state, sign in or quit. Those
+// draft, scroll, search, narrow to an address, mark read or unread, copy a link. It can't send,
+// discard, edit, reply, write, open a link, hand a conversation to another pane, sign in or quit. Those
 // stay with the person at the keyboard. The mail it reads on screen is outside content.
 import { agentServer } from "tui/agent";
 
 export const AGENT_NAME = "mly";
 
 // Keys an agent may press outside a dialog: moving, opening, scrolling, and the keys that only
-// change what's shown (1–4 lists, / search, i address, z quotes, r refresh, t colors, u unread).
+// change what's shown (1–4 lists, / search, i address, z quotes, r refresh, t colors, u unread),
+// m (mark read or unread) and o (a link's dialog, where an agent can copy it but not open it).
 const MOVES = new Set(["up", "down", "left", "right", "pageup", "pagedown", "home", "end", "enter", "escape", "tab"]);
-const LOOKS = new Set(["1", "2", "3", "4", "j", "k", "g", "G", "/", "i", "z", "r", "t", "u", " "]);
+const LOOKS = new Set(["1", "2", "3", "4", "j", "k", "g", "G", "/", "i", "z", "r", "t", "u", " ", "m", "o"]);
 // In a dialog an agent may use (search, choosing an address): typing and moving through it.
 const FIELD = new Set(["up", "down", "left", "right", "home", "end", "enter", "escape", "backspace", "delete", "text"]);
 
@@ -19,8 +20,8 @@ const FIELD = new Set(["up", "down", "left", "right", "home", "end", "enter", "e
 export function agentMayKey(state, key) {
   if (!state.signedIn || !key || key.ctrl || key.alt) return false;
   if (state.modal) {
-    if (!state.modal.agent) return key.name === "escape";
-    return FIELD.has(key.name);
+    if (state.modal.agent) return FIELD.has(key.name);
+    return key.name === "escape" || (key.name === "text" && (state.modal.agentKeys || []).includes(key.text));
   }
   if (key.name === "text") return LOOKS.has(key.text);
   // Enter on a draft asks to send it: an agent only highlights drafts, which shows them.

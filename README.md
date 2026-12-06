@@ -120,7 +120,7 @@ claude mcp add mly -- mly mcp
 
 It has two tools: `snapshot` (the screen as text, and the lists, tabs and dialogs with their state) and `act` (keys and component actions). It talks to the newest mly running as you on this computer, over a socket only you can open; if none is running it says so.
 
-An agent can switch lists, move through them, open a conversation, show a draft, scroll, search and narrow to an address. It can't send, discard or edit a draft, reply, write, open or copy a link, hand a conversation off, change read state, sign in or quit: those keys and dialogs are refused before they run, and mly checks again when the key arrives. In a confirmation an agent can only cancel. Opening a conversation marks it read as it does for you (unless you started mly with `--no-auto-read`).
+An agent can switch lists, move through them, open a conversation, show a draft, scroll, search, narrow to an address, mark a conversation read or unread, and copy a link. It can't send, discard or edit a draft, reply, write, open a link, hand a conversation off, sign in or quit: those keys and dialogs are refused before they run, and mly checks again when the key arrives. In a confirmation an agent can only cancel (or, for a link, copy it). Opening a conversation marks it read as it does for you (unless you started mly with `--no-auto-read`).
 
 What an agent reads on the screen includes mail, which strangers write. For reading and drafting replies, an agent is better served by the Mailly MCP server or CLI; its drafts then show up under **Drafts** for you to send.
 
