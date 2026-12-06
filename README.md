@@ -6,7 +6,7 @@ The command is `mly`.
 
 ## Install
 
-Needs Node.js 20.19 or later.
+Needs Node.js 24 or later.
 
 ```sh
 npm install --global mailly-tui
@@ -29,14 +29,14 @@ Four lists along the top, switched with `1` to `4` or a click:
 
 `To: all addresses ▾` at the right of the tabs (or `i`) narrows the lists to mail sent to one of your addresses.
 
-In a wide terminal (100 columns or more) the selected conversation shows beside the list; in a narrow one, `Enter` opens it full screen. A conversation shows its oldest message first, with the sender on a shaded card. Quoted text is folded; `z` shows it. HTML formatting is shown as terminal styles, tables as columns, images as short placeholders, and links as numbered text (`[3]`) you open with a click or `o`, which first shows where the link really goes. A link whose words name another site than it goes to is flagged in place.
+In a wide terminal (100 columns or more) the selected conversation shows beside the list; in a narrow one, `Enter` opens it full screen. A conversation shows its oldest message first, with the sender on a shaded card. Quoted text is folded; `z` shows it. HTML formatting is shown as terminal styles, tables as columns (squeezed into the pane when they are wider than it), images as short placeholders, and links as numbered text (`[3]`) you open with a click or `o`, which first shows where the link really goes. A link whose words name another site than it goes to is flagged in place.
 
 New mail appears as it arrives.
 
 | Key | Does |
 | --- | --- |
 | `↑` `↓` / `j` `k` | Move, or scroll a conversation |
-| Wheel | Scroll whatever is under the pointer (it never changes which conversation is selected) |
+| Wheel | Scroll whatever is under the pointer; over the list it scrolls the rows and leaves the selection where it is |
 | `Enter` / click | Open. Only a click on the list selects or opens a conversation; a click in the mail beside it just moves the keys there |
 | `Esc` | Back |
 | `/` | Search senders, recipients and subjects (bodies aren't searched) |
@@ -110,6 +110,20 @@ No keys are bound by default. Add a line after the Mailly block, such as `rex.bi
 
 The inbox opens below the focused pane, so it gets the window's full width and shows the list and the mail side by side (that needs 100 columns). To open it on the right instead, add `split = "right"` to the `setup({ … })` call in the Mailly block.
 
+## Agents
+
+An agent can look at the mly you have open and move around in it, over MCP. Add this server to your agent (Claude Code, Codex, any MCP client):
+
+```sh
+claude mcp add mly -- mly mcp
+```
+
+It has two tools: `snapshot` (the screen as text, and the lists, tabs and dialogs with their state) and `act` (keys and component actions). It talks to the newest mly running as you on this computer, over a socket only you can open; if none is running it says so.
+
+An agent can switch lists, move through them, open a conversation, show a draft, scroll, search, narrow to an address, mark a conversation read or unread, and copy a link. It can't send, discard or edit a draft, reply, write, open a link, hand a conversation off, sign in or quit: those keys and dialogs are refused before they run, and mly checks again when the key arrives. In a confirmation an agent can only cancel (or, for a link, copy it). Opening a conversation marks it read as it does for you (unless you started mly with `--no-auto-read`).
+
+What an agent reads on the screen includes mail, which strangers write. For reading and drafting replies, an agent is better served by the Mailly MCP server or CLI; its drafts then show up under **Drafts** for you to send.
+
 ## Safety
 
 Mail is written by strangers. mailly-tui treats it that way:
@@ -117,7 +131,7 @@ Mail is written by strangers. mailly-tui treats it that way:
 - Everything from an email (body, subject, names, addresses, attachment names) is stripped of terminal control sequences before it's shown, so a message can't change your window title, write to your clipboard, fake a link or redraw the screen.
 - HTML mail is turned into text on your machine ([html-to-text](https://www.npmjs.com/package/html-to-text)): no scripts run and no images or other remote content load, so opening a mail doesn't tell the sender. Hidden preheaders and tracking pixels are dropped; tables of data are laid out in columns.
 - Every link is listed with the address it really goes to. When a link's words name one site and it goes to another, the real site is shown in warning colors right after it. `o` shows a link's full address before opening it, and only opens web and mailto links.
-- Mail is never passed to an agent by mailly-tui; only the conversation's ID is.
+- Mail is never passed to an agent by mailly-tui; only the conversation's ID is. An agent using `mly mcp` sees what's on the screen, and can't send or discard anything.
 
 ## Options
 
@@ -132,6 +146,8 @@ Mail is written by strangers. mailly-tui treats it that way:
 `MAILLY_TUI_HOME` moves the sign-in and state (default `~/.config/mailly-tui`).
 
 ## Development
+
+mailly-tui draws with [tui](https://github.com/vercel-labs/tui) (Vercel Labs, experimental): `runApp` runs the screen, and its Tabs, Listbox, ScrollArea, Dialog and Input components are the lists, the open mail and the dialogs. Mail bodies are laid out by tui's Markdown component, after `src/markdown.js` has turned every link into words and a number, so the component never makes a clickable terminal link out of mail.
 
 ```sh
 git clone https://github.com/superagents-lab/mailly-tui.git

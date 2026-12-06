@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createTestApp } from "tui";
 import { draftRow, messageView, threadRow } from "../src/model.js";
 import { cleanText } from "../src/sanitize.js";
-import { cells, palette, PLAIN, strip } from "../src/term.js";
-import { inboxRows, renderScreen } from "../src/views.js";
+import { palette } from "../src/theme.js";
+import { drawScreen, inboxRows } from "../src/views.js";
 import { fixtureData } from "./fixtures/mock-api.mjs";
 
 function baseState() {
@@ -26,6 +27,20 @@ function baseState() {
   };
 }
 
+/** Handlers that record what the screen asked for. */
+function recorder() {
+  const calls = [];
+  const ui = new Proxy({}, { get: (_, name) => (...args) => { calls.push([name, ...args]); return true; } });
+  return { ui, calls };
+}
+
+/** The state drawn on a test terminal: its screen as text, cells and all. */
+function show(state, columns, rows, { colors = palette(true), ui = recorder().ui } = {}) {
+  const app = createTestApp({ columns, rows, mouse: true, theme: colors.theme, view: (frame) => drawScreen(frame, state, ui, colors) });
+  app.settle();
+  return app;
+}
+
 const SIZES = [[20, 6], [40, 10], [60, 20], [80, 24], [99, 30], [100, 30], [160, 50], [240, 70]];
 const VARIANTS = [
   {},
@@ -46,108 +61,131 @@ const VARIANTS = [
   { signedIn: false, signIn: { status: "waiting", url: "https://api.mailly.site/api/auth/oauth2/authorize?client_id=x" } },
 ];
 
-for (const colorsName of ["plain", "color"]) {
-  test(`every line fits its width, at every size (${colorsName})`, () => {
-    const colors = colorsName === "plain" ? PLAIN : palette(true);
-    for (const [w, h] of SIZES) {
-      for (const variant of VARIANTS) {
-        const state = { ...baseState(), ...variant };
-        const { lines } = renderScreen(state, w, h, colors);
-        assert.ok(lines.length <= h, `${w}x${h} ${JSON.stringify(variant).slice(0, 60)}: ${lines.length} lines`);
-        for (const line of lines) {
-          assert.ok(cells(line) <= w, `${w}x${h} ${JSON.stringify(variant).slice(0, 60)}: "${strip(line)}" is ${cells(line)} wide`);
-        }
-      }
-    }
-  });
-}
-
-test("hostile mail never puts its own escape sequences on screen", () => {
+test("every view draws at every size, mail and all", () => {
   for (const [w, h] of SIZES) {
     for (const variant of VARIANTS) {
-      const { lines } = renderScreen({ ...baseState(), ...variant }, w, h, PLAIN);
-      // PLAIN draws no colors; the only escape allowed is clip()'s own reset where it cuts a line.
-      for (const line of lines) assert.ok(!/[\x00-\x1f\x7f-\x9f‮]/.test(line.replaceAll("\x1b[0m", "")), JSON.stringify(line));
+      const app = show({ ...baseState(), ...variant }, w, h);
+      assert.equal(app.screen().length, h, `${w}x${h} ${JSON.stringify(variant).slice(0, 60)}`);
+    }
+  }
+});
+
+test("nothing from mail becomes a terminal hyperlink or an escape sequence", () => {
+  for (const [w, h] of SIZES) {
+    for (const variant of VARIANTS) {
+      const app = show({ ...baseState(), ...variant }, w, h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) assert.equal(app.cell(x, y).link, "", `${w}x${h} ${JSON.stringify(variant).slice(0, 60)} (${x},${y})`);
+      }
+      for (const line of app.screen()) assert.ok(!/[\x00-\x1f\x7f-\x9f\u202e\u2061-\u2064]/.test(line), JSON.stringify(line));
     }
   }
 });
 
 test("the reader flags a link whose words name another site, and collapses quotes", () => {
   const state = { ...baseState(), view: "thread" };
-  const text = renderScreen(state, 120, 60, PLAIN).lines.join("\n");
+  const text = show(state, 120, 60).screen().join("\n");
   assert.match(text, /https:\/\/yourbank\.example\/login\[1\] \(goes to evil\.example\)/);
   assert.equal(state.threadLinks.list[0], "https://evil.example/steal", "o and a click show the real address");
   assert.doesNotMatch(text, /earlier quoted line/);
   assert.match(text, /… 2 quoted lines/);
-  const shown = renderScreen({ ...baseState(), view: "thread", showQuotes: true, thread: { ...baseState().thread, bodies: new Map([["m2", { markdown: "> earlier quoted line" }]]) } }, 120, 60, PLAIN).lines.join("\n");
+  const shown = show({ ...baseState(), view: "thread", showQuotes: true, thread: { ...baseState().thread, bodies: new Map([["m2", { markdown: "> earlier quoted line" }]]) } }, 120, 60).screen().join("\n");
   assert.match(shown, /earlier quoted line/);
 });
 
+test("the warning about where a link goes is in the warning color", () => {
+  const colors = palette(true);
+  const app = show({ ...baseState(), view: "thread" }, 120, 60, { colors });
+  const at = app.find("(goes to evil.example)");
+  assert.ok(at);
+  assert.equal(app.cell(at.x + 1, at.y).fg, colors.warnBold.fg);
+  assert.equal(app.cell(at.x + 1, at.y).bold, true);
+});
+
 test("the draft view shows recipients and the full text", () => {
-  const text = renderScreen({ ...baseState(), view: "draft" }, 80, 40, PLAIN).lines.join("\n");
+  const text = show({ ...baseState(), view: "draft" }, 80, 40).screen().join("\n");
   assert.match(text, /To:\s+ada@example\.com/);
   assert.match(text, /Yes, Pro includes price alerts\./);
   assert.match(text, /revision 1/);
 });
 
-test("mouse rows map to list items", () => {
-  const { hits } = renderScreen(baseState(), 80, 24, PLAIN);
-  assert.equal(hits[0].y, 2);
-  assert.deepEqual(hits.map((h) => h.index), [0, 1, 2]);
+test("a click on a conversation in the list goes to its handler", () => {
+  const { ui, calls } = recorder();
+  const app = show(baseState(), 80, 24, { ui });
+  const at = app.find("Re: 关于");
+  app.click(at.x, at.y);
+  assert.deepEqual(calls.filter(([n]) => n === "highlightThread" || n === "pressThread").map(([n, id, d]) => [n, id, d.source]), [
+    ["highlightThread", "t3", "mouse"], ["pressThread", "t3", "mouse"],
+  ]);
 });
 
-test("a list scrolled with the wheel stays put and keeps its selection", () => {
+test("the wheel scrolls the list and leaves the highlight where it is", () => {
+  const { ui, calls } = recorder();
   const state = baseState();
-  const many = Array.from({ length: 40 }, (_, i) => ({ ...state.threads[0], id: `t${i}`, subject: `Subject ${i}` }));
-  const s = { ...state, threads: many, selected: 0, listTop: 20 };
-  const { lines, hits } = renderScreen(s, 80, 12, PLAIN);
-  assert.equal(hits[0].index, 20);
-  assert.ok(!lines.join("\n").includes("Subject 0 "));
-  assert.equal(s.selected, 0);
-  assert.deepEqual(s.listViews.inbox, { start: 20, max: 31 });
-  renderScreen({ ...s, listTop: 99 }, 80, 12, PLAIN);
-  const pinned = { ...s, listTop: 99 };
-  renderScreen(pinned, 80, 12, PLAIN);
-  assert.equal(pinned.listViews.inbox.start, 31, "clamped to the end");
+  state.threads = Array.from({ length: 30 }, (_, i) => ({ ...state.threads[0], id: `w${i}`, subject: `Wheel subject ${i}` }));
+  state.cursor = "w0";
+  const app = show(state, 80, 14, { ui });
+  const first = app.find("Wheel subject 0");
+  for (let i = 0; i < 3; i++) app.wheel(first.x, first.y, "down");
+  assert.equal(app.find("Wheel subject 0"), null);
+  assert.ok(app.find("Wheel subject 3"));
+  assert.deepEqual(calls.filter(([n]) => n === "highlightThread"), []);
+});
+
+test("letter keys are mly's: the list's typeahead never takes them", () => {
+  const { ui, calls } = recorder();
+  const app = show(baseState(), 80, 24, { ui });
+  for (const ch of "amxyz") app.press(ch);
+  assert.deepEqual(calls.filter(([n]) => n === "highlightThread"), []);
 });
 
 test("the selected conversation stays marked while the mail beside it has the keys", () => {
   const colors = palette(true);
-  const rowOf = (focus) => renderScreen({ ...baseState(), focus }, 140, 30, colors).lines.find((l) => strip(l).includes("Mallory"));
-  assert.match(rowOf("list"), /\x1b\[48;2;27;42;61m/);
-  assert.match(rowOf("reader"), /\x1b\[48;2;38;42;50m/);
+  const rowBg = (focus) => {
+    const state = { ...baseState(), focus };
+    const app = show(state, 140, 30, { colors });
+    const at = app.find("Mallory");
+    return app.cell(at.x, at.y).bg;
+  };
+  assert.equal(rowBg("list"), colors.wash.bg);
+  assert.equal(rowBg("reader"), colors.idleWash.bg);
 });
 
-test("a message's sender sits on a shaded card and its text is indented under it; nothing shows before the body", () => {
+test("a message's sender sits on a shaded card; the bars are shaded; nothing shows before the body", () => {
   const colors = palette(true);
   const s = { ...baseState(), focus: "reader" };
-  const lines = renderScreen(s, 140, 30, colors).lines;
-  assert.ok(lines.some((l) => /\x1b\[48;2;24;29;37m/.test(l) && strip(l).includes("Mallory")), "card");
-  assert.match(lines[0], /\x1b\[48;2;33;38;46m/, "top bar");
-  assert.match(lines.at(-1), /\x1b\[48;2;33;38;46m/, "hint bar");
-  const loading = renderScreen({ ...s, thread: { ...s.thread, bodies: new Map() } }, 140, 30, PLAIN).lines.join("\n");
-  assert.doesNotMatch(loading, /Pay now/);
+  const app = show(s, 140, 30, { colors });
+  const screen = app.screen();
+  const cardRow = screen.findIndex((l, y) => y > 2 && l.slice(60).includes("Mallory"));
+  assert.ok(cardRow > 0);
+  assert.equal(app.cell(139 - 2, cardRow).bg, colors.card.bg, "card");
+  assert.equal(app.cell(139, 0).bg, colors.bar.bg, "top bar");
+  assert.equal(app.cell(139, 29).bg, colors.bar.bg, "hint bar");
+  const loading = show({ ...s, thread: { ...s.thread, bodies: new Map() } }, 140, 30).screen().join("\n");
+  assert.doesNotMatch(loading, /Click/);
   assert.match(loading, /│ {3}Loading…/);
 });
 
-test("the tabs are the lists, counted, and know where they are on screen", () => {
+test("the tabs are the lists, counted, and a click on one opens it", () => {
+  const { ui, calls } = recorder();
   const s = { ...baseState(), drafts: [{}, {}], unreadCount: 2, unreadMore: true };
-  const lines = renderScreen(s, 140, 30, PLAIN).lines;
-  assert.match(lines[1], /1 Inbox {3}2 Unread 2\+ {3}3 Drafts 2 {3}4 Spam/);
-  assert.match(lines[1], /To: all addresses ▾ $/);
-  assert.doesNotMatch(lines[0], /unread|to review/);
-  const spam = s.tabHits.find((h) => h.tab === "spam");
-  assert.equal(lines[1].slice(spam.x0, spam.x1), " 4 Spam ");
-  const picker = s.tabHits.find((h) => h.address);
-  assert.equal(lines[1].slice(picker.x0, picker.x1), "To: all addresses ▾");
-  const narrowed = renderScreen({ ...s, address: { id: "a2", label: "sales@example.com" } }, 140, 30, PLAIN).lines;
+  const app = show(s, 140, 30, { ui });
+  const lines = app.screen();
+  assert.match(lines[1], /1 Inbox {2}2 Unread 2\+ {2}3 Drafts 2 {2}4 Spam/);
+  assert.match(lines[1], /To: all addresses ▾$/);
+  const spam = app.find("4 Spam");
+  app.click(spam.x, spam.y);
+  const picker = app.find("To: all addresses");
+  app.click(picker.x, picker.y);
+  assert.deepEqual(calls.filter(([n]) => n === "showTab" || n === "chooseAddress").map(([n, v]) => [n, v ?? null]), [["showTab", "spam"], ["chooseAddress", null]]);
+  const narrowed = show({ ...s, address: { id: "a2", label: "sales@example.com" } }, 140, 30).screen();
   assert.match(narrowed[1], /To: sales@example\.com ▾/);
 });
 
 test("mail held as spam says so on its card", () => {
   const raw = [{ ...fixtureData().messages.find((m) => m.id === "m5") }];
   const s = { ...baseState(), box: "spam", focus: "reader", thread: { id: "t5", raw, messages: raw.map(messageView), bodies: new Map([["m5", { text: "Claim it now" }]]) } };
-  const text = renderScreen(s, 140, 30, PLAIN).lines.join("\n");
+  const text = show(s, 140, 30).screen().join("\n");
   assert.match(text, /Held as spam: Failed SPF and DMARC\. Release it in Mailly to reply\./);
 });
 
@@ -159,19 +197,29 @@ test("Unread from Mailly is shown as it came; from an older server it's filtered
   assert.equal(inboxRows({ ...s, serverUnread: false }).length, s.threads.length - read);
 });
 
-test("links in the reader are clickable where they are on screen", () => {
+test("a click on a link in the mail asks to show where it goes", () => {
   const raw = [{ ...fixtureData().messages.find((m) => m.id === "m1") }];
+  const { ui, calls } = recorder();
   const s = { ...baseState(), focus: "reader", thread: { id: "t1", raw, messages: raw.map(messageView), bodies: new Map([["m1", { markdown: raw[0].markdown }]]) } };
-  const { lines } = renderScreen(s, 140, 30, PLAIN);
+  const app = show(s, 140, 30, { ui });
   assert.equal(s.linkHits.length, 1);
-  for (const h of s.linkHits) assert.equal(lines[h.y].slice(h.x0, h.x1), "our pricing[1]");
-  assert.doesNotMatch(lines.join("\n"), /example\.com\/pricing|Links \(/, "no list of addresses under the mail");
-  assert.equal(s.threadLinks.list[s.linkHits[0].n - 1], "https://example.com/pricing");
+  const lines = app.screen();
+  const hit = s.linkHits[0];
+  assert.equal([...lines[hit.y]].join("").slice(hit.x0, hit.x1), "our pricing[1]");
+  assert.doesNotMatch(lines.join("\n"), /example\.com\/pricing/, "no list of addresses under the mail");
+  app.click(hit.x0 + 2, hit.y);
+  assert.deepEqual(calls.filter(([n]) => n === "pressLink"), [["pressLink", 1]]);
+  assert.equal(s.threadLinks.list[0], "https://example.com/pricing");
 });
 
-test("a warning in a confirmation is shown in its own color", () => {
+test("a warning in a confirmation is shown in its own color, and its keys go to the dialog", () => {
   const colors = palette(true);
-  const text = renderScreen({ ...baseState(), modal: { type: "confirm", title: "Link 1 goes somewhere else", danger: true, lines: [{ warn: "Careful: the link's text says a.example, but it goes to b.example." }, "", { label: "Site:", value: "b.example" }] } }, 120, 30, colors).lines.join("\n");
-  assert.match(strip(text), /Careful: the link's text says a\.example, but it goes to b\.example\./);
-  assert.match(text, /\x1b\[1;38;2;240;176;74mCareful/);
+  const { ui, calls } = recorder();
+  const app = show({ ...baseState(), modal: { type: "confirm", title: "Link 1 goes somewhere else", danger: true, lines: [{ warn: "Careful: the link's text says a.example, but it goes to b.example." }, "", { label: "Site:", value: "b.example" }] } }, 120, 30, { colors, ui });
+  const at = app.find("Careful");
+  assert.ok(at);
+  assert.equal(app.cell(at.x, at.y).fg, colors.warnBold.fg);
+  app.press("enter");
+  app.press("c");
+  assert.deepEqual(calls.filter(([n]) => n === "modalKey").map(([, k]) => k.name === "char" ? k.text : k.name), ["enter", "c"]);
 });

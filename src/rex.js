@@ -32,8 +32,3 @@ export function typeInto(blockId, text, { run } = {}) {
   const res = rex(["send", "-b", blockId, text.replace(/[\r\n]+/g, " ")], { run });
   return !res.error && res.status === 0;
 }
-
-/** OSC 52: puts `text` on the clipboard in terminals that allow it. */
-export function clipboardSequence(text) {
-  return `\x1b]52;c;${Buffer.from(String(text), "utf8").toString("base64")}\x07`;
-}

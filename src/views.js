@@ -1,8 +1,15 @@
-// Pure renderer: state in, screen lines (and mouse hit rows) out. No I/O, so tests can draw every
-// view at many sizes. Mail text arrives here already cleaned by model.js.
-import { cells, clip, fit, padEnd, PLAIN, spread, wrap } from "./term.js";
-import { bodyLines, newLinks, parseBody, parsePlain } from "./markdown.js";
+// The screen, drawn into a tui frame from the state: tui's Tabs for the lists along the top, Listbox
+// for the conversations and drafts, ScrollArea for the open mail, Dialog for confirmations and
+// questions. Nothing here talks to Mailly: what a key or a click means goes to `ui`, the handlers
+// tui.js passes in. Mail text arrives here already cleaned by model.js.
+import {
+  center, Dialog, drawLines, Input, Listbox, mergeStyles, paint, ScrollArea, Tabs, text, truncate, widthOf, wrap,
+} from "tui";
+import { layoutBody } from "./body.js";
+import { newLinks } from "./markdown.js";
 import { formatBytes, formatFull, formatWhen } from "./model.js";
+import { Hotspot, KeyScope, Wheel } from "./parts.js";
+import { palette } from "./theme.js";
 
 export const WIDE = 100;
 /** The lists along the top. Each tab is its own list; the open conversation is never a tab. */
@@ -16,33 +23,12 @@ export const TABS = [
 /** The tab whose list is on screen. */
 export const activeTab = (state) => (state.view === "drafts" || state.view === "draft" ? "drafts" : state.box || "inbox");
 
-const rule = (width, colors) => colors.border("─".repeat(Math.max(0, width)));
-
-/** Top bar and the tab row. Writes where each tab and the address picker are to state.tabHits. */
-function header(state, width, colors, top = 1) {
-  const live = state.live === "live" ? colors.up("● live")
-    : state.live === "offline" ? colors.down("○ offline")
-      : colors.dim("○ connecting");
-  const left = `${colors.brandBold(" Mailly")} ${colors.dim(state.me?.email || "")}`;
-  const active = activeTab(state);
-  const hits = [];
-  let x = 1;
-  const tabs = " " + TABS.map((v) => {
-    const count = v.id === "drafts" ? state.drafts.length : v.id === "unread" ? state.unreadCount : 0;
-    const text = ` ${v.key} ${v.label}${count ? ` ${count}${v.id === "unread" && state.unreadMore ? "+" : ""}` : ""} `;
-    hits.push({ y: top, x0: x, x1: x + cells(text), tab: v.id });
-    x += cells(text) + 1;
-    return active === v.id ? colors.selected(colors.bold(text)) : colors.dim(text);
-  }).join(" ");
-  const scope = `To: ${state.address?.label || "all addresses"} ▾`;
-  const right = [
-    state.query ? colors.warn(`search: ${fit(state.query, 24)}`) : "",
-    state.address ? colors.brand(scope) : colors.dim(scope),
-  ].filter(Boolean).join(colors.dim("  ·  "));
-  const scopeW = cells(scope);
-  hits.push({ y: top, x0: width - 1 - scopeW, x1: width - 1, address: true });
-  state.tabHits = hits;
-  return [colors.bar(padEnd(spread(left, live + " ", width), width)), spread(tabs, right + " ", width)];
+export function inboxRows(state) {
+  // A conversation read while the Unread list is open stays in it until you leave, so the list
+  // doesn't shift under the selection.
+  // Mailly's own Unread list is already unread; an older server's is filtered here.
+  if (state.box !== "unread" || state.serverUnread) return state.threads;
+  return state.threads.filter((t) => t.unread || state.readHere?.has(t.id));
 }
 
 const HINTS = {
@@ -54,358 +40,493 @@ const HINTS = {
   draft: "↑↓ scroll · y send · e edit · x discard · Esc back",
 };
 
-function footer(state, width, colors) {
-  const toast = state.toast;
+// ---------------------------------------------------------------------------
+// Pieces of text: [{ text, style }] with style a tui StyleInput, laid on one row.
+
+const piece = (value, style = {}) => ({ text: String(value ?? ""), style });
+const width = (pieces) => pieces.reduce((n, p) => n + widthOf(p.text), 0);
+
+/** Pieces cut to `columns` cells. */
+function fitPieces(pieces, columns) {
+  const out = [];
+  let left = Math.max(0, columns);
+  for (const p of pieces) {
+    if (left <= 0) break;
+    const w = widthOf(p.text);
+    if (w <= left) {
+      out.push(p);
+      left -= w;
+    } else {
+      out.push({ ...p, text: truncate(p.text, left) });
+      left = 0;
+    }
+  }
+  return out;
+}
+
+/** `left` at the start and `right` at the end of a row `columns` wide; `left` gives way first. */
+function spread(left, right, columns) {
+  const r = fitPieces(right, columns);
+  const l = fitPieces(left, Math.max(0, columns - width(r) - 1));
+  const gap = Math.max(0, columns - width(l) - width(r));
+  return [...l, piece(" ".repeat(gap)), ...r];
+}
+
+/** Pieces → a line of tui spans, every piece over `base` (a card's background). */
+function toLine(frame, pieces, columns, base = null) {
+  const fitted = fitPieces(pieces, columns);
+  if (base) fitted.push(piece(" ".repeat(Math.max(0, columns - width(fitted)))));
+  return fitted.map((p) => ({ text: p.text, style: frame.styles.style(base ? mergeStyles(base, p.style) : p.style) }));
+}
+
+/** Draws pieces at a point, clipped to `columns`, over `base`. */
+function drawPieces(frame, x, y, pieces, columns, base = {}) {
+  let at = x;
+  for (const p of fitPieces(pieces, columns)) at = text(frame, at, y, p.text, mergeStyles(base, p.style));
+  return at;
+}
+
+// ---------------------------------------------------------------------------
+// Focus: tui gives the keys to one part at a time. Which one follows the state (list or mail);
+// a click or Tab that moves it is read back into the state.
+
+const FOCUS = {
+  inbox: { list: "inbox/content", reader: "reader/viewport", tabs: "lists/list" },
+  thread: { reader: "reader/viewport", list: "reader/viewport", tabs: "lists/list" },
+  drafts: { list: "drafts/content", reader: "draft/viewport", tabs: "lists/list" },
+  draft: { reader: "draft/viewport", list: "draft/viewport", tabs: "lists/list" },
+};
+
+function syncFocus(frame, state, wide) {
+  if (state.modal || !state.signedIn) {
+    state.focusAssigned = null;
+    return;
+  }
+  const ids = { ...(FOCUS[state.view] || FOCUS.inbox) };
+  // Only what is drawn can have the keys: a narrow inbox has no mail beside the list.
+  if ((state.view === "inbox" && !wide) || (state.view === "drafts" && !(wide && state.drafts.length))) ids.reader = ids.list;
+  if (state.focusAssigned && frame.focused && frame.focused !== state.focusAssigned) {
+    const moved = Object.entries(ids).find(([, id]) => id === frame.focused)?.[0];
+    if (moved) state.focus = moved;
+  }
+  if (state.view === "thread" || state.view === "draft") {
+    if (state.focus !== "tabs") state.focus = "reader";
+  }
+  const id = ids[state.focus] || ids.list;
+  frame.focused = id;
+  state.focusAssigned = id;
+}
+
+// ---------------------------------------------------------------------------
+// Header and footer
+
+function header(frame, state, c, ui) {
+  const columns = frame.rect.columns;
+  paint(frame, { x: 0, y: 0, columns, rows: 1 }, c.bar);
+  const live = state.live === "live" ? piece("● live", c.up)
+    : state.live === "offline" ? piece("○ offline", c.down)
+      : piece("○ connecting", c.muted);
+  drawPieces(frame, 0, 0, spread([piece(" Mailly", c.accentBold), piece(` ${state.me?.email || ""}`, c.muted)], [live, piece(" ")], columns), columns, c.bar);
+
+  const scope = `To: ${state.address?.label || "all addresses"} ▾`;
+  const right = [
+    ...(state.query ? [piece(`search: ${truncate(state.query, 24)}`, c.warn), piece("  ·  ", c.muted)] : []),
+    piece(scope, state.address ? c.accent : c.muted),
+  ];
+  const rightW = Math.min(width(right), Math.max(0, columns - 2));
+  const scopeW = Math.min(widthOf(scope), rightW);
+  const x = columns - 1 - rightW;
+  drawPieces(frame, x, 1, right, rightW);
+  Hotspot.Root(frame, { id: "address", label: "Show mail sent to", onPress: () => ui.chooseAddress() }, (root) => {
+    Hotspot.Spot(root, { x: columns - 1 - scopeW, y: 1, columns: scopeW, rows: 1 }, null, { value: "address", label: scope });
+  });
+
+  const items = TABS.map((t) => {
+    const count = t.id === "drafts" ? state.drafts.length : t.id === "unread" ? state.unreadCount : 0;
+    return { value: t.id, label: `${t.key} ${t.label}${count ? ` ${count}${t.id === "unread" && state.unreadMore ? "+" : ""}` : ""}` };
+  });
+  Tabs.Root(frame, { id: "lists", label: "Lists", items, value: activeTab(state), onValueChange: (v) => ui.showTab(v) }, (root) => {
+    Tabs.List(root, { x: 1, y: 1, columns: Math.max(0, x - 2), rows: 1 });
+  });
+}
+
+function footer(frame, state, c) {
+  const { columns, rows } = frame.rect;
+  const y = rows - 1;
+  paint(frame, { x: 0, y, columns, rows: 1 }, c.bar);
+  const toast = state.toast && state.toast.until > state.now ? state.toast : null;
   if (toast) {
-    const paint = toast.kind === "error" ? colors.down : toast.kind === "ok" ? colors.up : colors.warn;
-    return colors.bar(padEnd(" " + paint(fit(toast.text, width - 2)), width));
+    const style = toast.kind === "error" ? c.down : toast.kind === "ok" ? c.up : c.warn;
+    drawPieces(frame, 1, y, [piece(toast.text, style)], columns - 2, c.bar);
+    return;
   }
   const key = state.view === "inbox" && state.focus === "reader" ? "reader"
     : state.view === "inbox" && state.box === "spam" ? "spam" : state.view;
-  return colors.bar(padEnd(" " + colors.dim(fit(HINTS[key] || "", width - 2)), width));
+  drawPieces(frame, 1, y, [piece(HINTS[key] || "", c.muted)], columns - 2, c.bar);
 }
 
 // ---------------------------------------------------------------------------
-// Inbox list
+// Lists
 
-export function inboxRows(state) {
-  // A conversation read while the Unread list is open stays in it until you leave, so the list
-  // doesn't shift under the selection.
-  // Mailly's own Unread list is already unread; an older server's is filtered here.
-  if (state.box !== "unread" || state.serverUnread) return state.threads;
-  return state.threads.filter((t) => t.unread || state.readHere?.has(t.id));
+function threadPieces(t, columns, c, now) {
+  const fromW = Math.max(8, Math.min(22, Math.floor(columns * 0.28)));
+  const count = t.count > 1 ? ` ${t.count}` : "";
+  const from = truncate(t.from, Math.max(1, fromW - widthOf(count)));
+  const pad = " ".repeat(Math.max(0, fromW - widthOf(from) - widthOf(count)));
+  const bold = t.unread ? { bold: true } : {};
+  const left = [
+    piece(" "), piece(t.unread ? "●" : " ", t.unread ? c.accentBold : {}), piece(" "),
+    piece(from, bold), piece(count, c.muted), piece(pad), piece(" "),
+    piece(t.subject, bold), ...(t.snippet ? [piece(` — ${t.snippet}`, c.muted)] : []),
+  ];
+  const right = [...(t.attachments ? [piece(" +file", c.muted)] : []), piece(` ${formatWhen(t.at, now)} `, c.muted)];
+  return spread(left, right, columns);
 }
 
-function threadLine(t, width, colors, now) {
-  const when = formatWhen(t.at, now);
-  const mark = t.unread ? colors.brandBold("●") : " ";
-  const fromW = Math.max(8, Math.min(22, Math.floor(width * 0.28)));
-  const count = t.count > 1 ? colors.dim(` ${t.count}`) : "";
-  const fromText = fit(t.from, fromW - cells(count.replace(/\x1b\[[0-9;]*m/g, "")));
-  const from = padEnd((t.unread ? colors.bold(fromText) : fromText) + count, fromW);
-  const clip2 = t.attachments ? colors.dim(" +file") : "";
-  const subject = t.unread ? colors.bold(t.subject) : t.subject;
-  const rest = `${subject}${t.snippet ? colors.dim(` — ${t.snippet}`) : ""}`;
-  return spread(` ${mark} ${from} ${rest}`, `${clip2} ${colors.dim(when)} `, width);
+function draftPieces(d, columns, c, now) {
+  const badge = d.status === "failed" ? piece("failed ", c.downBold) : d.status === "sending" ? piece("sending ", c.warn) : piece("review ", c.warn);
+  const firstLine = d.text.split("\n").find((l) => l.trim()) || "";
+  const whoW = Math.max(8, Math.min(24, Math.floor(columns * 0.28)));
+  const who = truncate(d.with ? `To ${d.with}` : "Reply", whoW);
+  return spread(
+    [piece(" "), badge, piece(who + " ".repeat(Math.max(0, whoW - widthOf(who)))), piece(" "), piece(d.subject), piece(` — ${firstLine}`, c.muted)],
+    [piece(`${formatWhen(d.at, now)} `, c.muted)],
+    columns,
+  );
 }
 
 /**
- * First row shown. `pinned` is where the mouse wheel left the list (null follows the selection).
- * The result is written to state.listViews so the wheel knows where it starts from.
+ * A list of rows on tui's Listbox. `rows` are [{ id, pieces }]; `cursor` is the highlighted id.
+ * Labels start with a space so the list's typeahead never takes mly's letter keys.
  */
-function listWindow(state, name, count, selected, height, pinned) {
-  const max = Math.max(0, count - height);
-  const start = pinned != null
-    ? Math.max(0, Math.min(pinned, max))
-    : Math.max(0, Math.min(selected - Math.floor(height / 2), max));
-  state.listViews = { ...state.listViews, [name]: { start, max } };
-  return start;
+function list(frame, rect, { id, label, rows, cursor, open, c, onHighlight, onPress, empty }) {
+  // An empty list is still drawn, so it keeps the keys while it fills.
+  if (!rows.length) empty.forEach((line, i) => drawPieces(frame, rect.x + 2, rect.y + 1 + i, [line], rect.columns - 2));
+  const items = rows.map((r) => ({ value: r.id, label: ` ${r.label}` }));
+  let scroll = () => {};
+  Listbox.Root(frame, { id, label, items, highlighted: cursor, value: open ?? "", loop: false, onHighlight, onValueChange: onPress }, (root) => {
+    Listbox.Content(root, rect, (content) => {
+      const index = Math.max(0, rows.findIndex((r) => r.id === cursor));
+      // The wheel scrolls the rows and leaves the highlight where it is; the list follows the
+      // highlight again once it moves.
+      const moved = content.state.followed !== cursor;
+      content.state.followed = cursor;
+      const most = Math.max(0, rows.length - rect.rows);
+      const offset = moved ? scrollTo(content.state.offset, index, rect.rows, rows.length) : Math.max(0, Math.min(most, content.state.offset));
+      content.state.offset = offset;
+      for (let row = 0; row < rect.rows && offset + row < rows.length; row++) {
+        const r = rows[offset + row];
+        Listbox.Item(content, { x: rect.x, y: rect.y + row, columns: rect.columns, rows: 1 }, (item) => {
+          // The row the keys are on; the open conversation stays marked while you read it beside the list.
+          const base = item.value === cursor ? (content.focused ? c.wash : c.idleWash) : {};
+          paint(frame, item.rect, base);
+          drawPieces(frame, item.rect.x, item.rect.y, r.pieces, item.rect.columns, base);
+        }, items[offset + row]);
+      }
+      scroll = (step) => { content.state.offset = Math.max(0, Math.min(most, content.state.offset + step)); };
+    });
+  });
+  // Drawn over the list, outside it, so a click still reaches the row beneath.
+  Wheel.Root(frame, { id: `${id}-wheel`, label, onWheel: (step) => scroll(step) }, (wheel) => Wheel.Area(wheel, rect, null, { value: "wheel", label }));
 }
 
-function renderInboxList(state, width, height, colors, top) {
+/** The first row in view, moving as little as it can to show row `index`. */
+function scrollTo(offset, index, rows, total) {
+  const most = Math.max(0, total - rows);
+  let next = offset;
+  if (index < next) next = index;
+  else if (index >= next + rows) next = index - rows + 1;
+  return Math.max(0, Math.min(most, next));
+}
+
+function inboxList(frame, rect, state, c, ui) {
   const rows = inboxRows(state);
-  const lines = [];
-  const hits = [];
-  if (!rows.length) {
-    const msg = state.loading ? "Loading your inbox…"
-      : state.query ? "No conversations match this search."
-        : state.box === "unread" ? "Nothing unread."
-          : state.box === "spam" ? "Nothing held as spam." : "No mail yet.";
-    lines.push("", "  " + colors.dim(msg));
-    while (lines.length < height) lines.push("");
-    return { lines, hits };
-  }
-  const start = listWindow(state, "inbox", rows.length, state.selected, height, state.listTop);
-  for (let i = start; i < Math.min(rows.length, start + height); i++) {
-    const line = threadLine(rows[i], width, colors, state.now);
-    const focusedList = state.view === "inbox" && state.focus !== "reader";
-    // The open conversation stays marked while you read it beside the list.
-    lines.push(i === state.selected ? (focusedList ? colors.selected : colors.selectedIdle)(padEnd(line, width)) : line);
-    hits.push({ y: top + lines.length - 1, index: i });
-  }
-  if (state.cursor && lines.length < height) lines.push("  " + colors.dim(state.loadingMore ? "Loading more…" : "↓ more"));
-  while (lines.length < height) lines.push("");
-  return { lines, hits };
+  const msg = state.loading ? "Loading your inbox…"
+    : state.query ? "No conversations match this search."
+      : state.box === "unread" ? "Nothing unread."
+        : state.box === "spam" ? "Nothing held as spam." : "No mail yet.";
+  const listRect = state.cursor && rows.length ? { ...rect, rows: Math.max(1, rect.rows - 1) } : rect;
+  list(frame, listRect, {
+    id: "inbox", label: "Conversations", c,
+    rows: rows.map((t) => ({ id: t.id, label: `${t.from} — ${t.subject}`, pieces: threadPieces(t, rect.columns, c, state.now) })),
+    cursor: rows[state.selected]?.id, open: state.thread?.id,
+    onHighlight: (id, details) => ui.highlightThread(id, details),
+    onPress: (id, details) => ui.pressThread(id, details),
+    empty: [piece(msg, c.muted)],
+  });
+  if (listRect !== rect) drawPieces(frame, rect.x + 2, rect.y + rect.rows - 1, [piece(state.loadingMore ? "Loading more…" : "↓ more", c.muted)], rect.columns - 2);
+}
+
+function draftList(frame, rect, state, c, ui) {
+  list(frame, rect, {
+    id: "drafts", label: "Drafts", c,
+    rows: state.drafts.map((d) => ({ id: d.id, label: `${d.with} — ${d.subject}`, pieces: draftPieces(d, rect.columns, c, state.now) })),
+    cursor: state.drafts[state.draftSelected]?.id,
+    onHighlight: (id, details) => ui.highlightDraft(id, details),
+    onPress: (id, details) => ui.pressDraft(id, details),
+    empty: state.draftsLoaded
+      ? [piece("No drafts waiting for you.", c.muted), piece(""), piece("Reply drafts your agents save (Mailly MCP or CLI) show up here for you to send.", c.muted)]
+      : [piece("Loading drafts…", c.muted)],
+  });
 }
 
 // ---------------------------------------------------------------------------
-// Thread reader
-
-// Parsed bodies, kept with the body object they came from.
-const parsed = new WeakMap();
-function blocksOf(body) {
-  if (!parsed.has(body)) parsed.set(body, body.markdown != null ? parseBody(body.markdown) : parsePlain(body.text));
-  return parsed.get(body);
-}
+// The open conversation
 
 /**
- * The conversation as lines. Links are numbered across the whole thread; `links` receives them
- * (links.list[n - 1] is link n) so `o` can open one.
+ * The conversation as lines of tui spans, `columns` wide. Links are numbered across the whole
+ * thread; `links` receives them (links.list[n - 1] is link n) so `o` can open one, and `areas`
+ * says where each sits ({ row, x0, x1, n }) so a click can.
  */
-export function readerLines(thread, width, colors, { showQuotes = false, canSend = true, links = newLinks() } = {}) {
-  if (!thread) return ["", "  " + colors.dim("Select a conversation.")];
-  if (thread.error) return ["", "  " + colors.down(thread.error)];
-  if (!thread.messages) return ["", "  " + colors.dim("Loading…")];
-  const w = Math.max(10, width - 2);
-  // The mail itself sits indented under a shaded card of who sent it, apart from mly's own text.
-  const bw = Math.max(10, width - 4);
-  const card = (line) => colors.card(padEnd(" " + line, width));
+export function readerLines(frame, thread, columns, c, { showQuotes = false, canSend = true, links = newLinks() } = {}) {
   const out = [];
-  // areas[i]: where links sit on out[i] ([{ x0, x1, n }]), so a click on one can open it.
   const areas = [];
-  out.links = areas;
+  const say = (pieces, base = null) => out.push(toLine(frame, pieces, columns, base));
+  if (!thread) return { lines: [[], toLine(frame, [piece("  Select a conversation.", c.muted)], columns)], areas };
+  if (thread.error) return { lines: [[], toLine(frame, [piece(`  ${thread.error}`, c.down)], columns)], areas };
+  if (!thread.messages) return { lines: [[], toLine(frame, [piece("  Loading…", c.muted)], columns)], areas };
+  const w = Math.max(10, columns - 2);
+  // The mail itself sits indented under a shaded card of who sent it, apart from mly's own text.
+  const bw = Math.max(10, columns - 4);
+  const card = (pieces) => say([piece(" "), ...pieces], c.card);
+  const rule = () => say([piece("─".repeat(Math.max(0, columns)), c.border)]);
   const first = thread.messages[0];
   const subject = first?.subject || "(no subject)";
-  for (const line of wrap(subject, w)) out.push(" " + colors.brandBold(line));
-  out.push(" " + colors.dim(`${thread.messages.length} message${thread.messages.length === 1 ? "" : "s"}`));
-  out.push(rule(width, colors));
+  for (const line of wrap(subject, w)) say([piece(" "), piece(line, c.accentBold)]);
+  say([piece(` ${thread.messages.length} message${thread.messages.length === 1 ? "" : "s"}`, c.muted)]);
+  rule();
   thread.messages.forEach((m, index) => {
-    const who = m.outbound ? `${m.from} ${colors.dim("(you)")}` : m.from;
-    out.push(card(spread(m.unread ? colors.bold(colors.brand(who)) : colors.bold(who), colors.dim(formatFull(m.at)), w)));
-    for (const line of wrap(`To: ${m.to.join(", ")}`, w)) out.push(card(colors.dim(line)));
-    if (m.cc.length) for (const line of wrap(`Cc: ${m.cc.join(", ")}`, w)) out.push(card(colors.dim(line)));
-    if (m.subject && index > 0 && m.subject !== subject) out.push(card(colors.dim(`Subject: ${fit(m.subject, w - 9)}`)));
-    if (m.held) for (const line of wrap(`Held as spam${m.held === true ? "" : `: ${m.held}`}. Release it in Mailly to reply.`, w)) out.push(card(colors.warn(line)));
+    const who = [piece(m.from, m.unread ? c.accentBold : { bold: true }), ...(m.outbound ? [piece(" (you)", c.muted)] : [])];
+    card(spread(who, [piece(formatFull(m.at), c.muted)], w));
+    for (const line of wrap(`To: ${m.to.join(", ")}`, w)) card([piece(line, c.muted)]);
+    if (m.cc.length) for (const line of wrap(`Cc: ${m.cc.join(", ")}`, w)) card([piece(line, c.muted)]);
+    if (m.subject && index > 0 && m.subject !== subject) card([piece(`Subject: ${truncate(m.subject, w - 9)}`, c.muted)]);
+    if (m.held) for (const line of wrap(`Held as spam${m.held === true ? "" : `: ${m.held}`}. Release it in Mailly to reply.`, w)) card([piece(line, c.warn)]);
     if (m.attachments.length) {
-      const list = m.attachments.map((a) => `${a.name}${a.size ? ` (${formatBytes(a.size)})` : ""}`).join(", ");
-      for (const line of wrap(`Attachments: ${list}`, w)) out.push(card(colors.dim(line)));
+      const names = m.attachments.map((a) => `${a.name}${a.size ? ` (${formatBytes(a.size)})` : ""}`).join(", ");
+      for (const line of wrap(`Attachments: ${names}`, w)) card([piece(line, c.muted)]);
     }
-    out.push("");
+    out.push([]);
     const body = thread.bodies?.get(m.id);
     if (!body) {
       // Nothing of the mail until its body is here, so the text doesn't change under you.
-      out.push("   " + colors.dim("Loading…"));
+      say([piece("   Loading…", c.muted)]);
     } else {
-      const laid = bodyLines(blocksOf(body), bw, colors, { showQuotes, links });
-      if (!laid.lines.length) out.push("   " + colors.dim("(no text)"));
-      laid.lines.forEach((line, i) => {
-        areas[out.length] = laid.areas[i].map((a) => ({ x0: a.x0 + 3, x1: a.x1 + 3, n: a.n }));
-        out.push("   " + line);
+      const laid = layoutBody(body, bw, {
+        styles: frame.styles, theme: c.theme, showQuotes, links,
+        linkStyle: frame.styles.style(c.accent), warnStyle: frame.styles.style(c.warnBold),
       });
+      if (!laid.lines.length) say([piece("   (no text)", c.muted)]);
+      const top = out.length;
+      for (const a of laid.areas) areas.push({ row: top + a.row, x0: a.x0 + 3, x1: a.x1 + 3, n: a.n });
+      for (const line of laid.lines) out.push([{ text: "   ", style: 0 }, ...line]);
       // The links' addresses aren't listed under the mail: `o` or a click on one shows where it goes.
     }
-    out.push("");
-    out.push(rule(width, colors));
+    out.push([]);
+    rule();
   });
-  if (!canSend) out.push(" " + colors.warn("Your sign-in can't send mail. Run `mly login` and keep “send” checked."));
-  return out;
+  if (!canSend) say([piece(" Your sign-in can't send mail. Run `mly login` and keep “send” checked.", c.warn)]);
+  return { lines: out, areas };
 }
-
-function scrolled(lines, scroll, height) {
-  const max = Math.max(0, lines.length - height);
-  const top = Math.max(0, Math.min(scroll, max));
-  const view = lines.slice(top, top + height);
-  while (view.length < height) view.push("");
-  return { view, top, max };
-}
-
-// ---------------------------------------------------------------------------
-// Drafts
 
 /** "To:      value", the value wrapped under itself. */
-export function labeled(label, value, width) {
+export function labeled(label, value, columns) {
   const pad = 9;
-  return wrap(value, Math.max(4, width - pad)).map((l, i) => (i ? " ".repeat(pad) : label.padEnd(pad)) + l);
+  return wrap(value, Math.max(4, columns - pad)).map((l, i) => (i ? " ".repeat(pad) : label.padEnd(pad)) + l);
 }
 
-function draftLine(d, width, colors, now) {
-  const badge = d.status === "failed" ? colors.downBold("failed ")
-    : d.status === "sending" ? colors.warn("sending ")
-      : colors.warn("review ");
-  const firstLine = d.text.split("\n").find((l) => l.trim()) || "";
-  const who = fit(d.with ? `To ${d.with}` : "Reply", Math.max(8, Math.min(24, Math.floor(width * 0.28))));
-  return spread(` ${badge}${padEnd(who, Math.max(8, Math.min(24, Math.floor(width * 0.28))))} ${d.subject}${colors.dim(` — ${firstLine}`)}`, `${colors.dim(formatWhen(d.at, now))} `, width);
-}
-
-function renderDraftList(state, width, height, colors, top) {
-  const lines = [];
-  const hits = [];
-  if (!state.drafts.length) {
-    lines.push("", "  " + colors.dim(state.draftsLoaded ? "No drafts waiting for you." : "Loading drafts…"));
-    lines.push("", "  " + colors.dim("Reply drafts your agents save (Mailly MCP or CLI) show up here for you to send."));
-    while (lines.length < height) lines.push("");
-    return { lines, hits };
-  }
-  const start = listWindow(state, "drafts", state.drafts.length, state.draftSelected, height, state.draftListTop);
-  for (let i = start; i < Math.min(state.drafts.length, start + height); i++) {
-    const line = draftLine(state.drafts[i], width, colors, state.now);
-    lines.push(i === state.draftSelected ? colors.selected(padEnd(line, width)) : line);
-    hits.push({ y: top + lines.length - 1, index: i });
-  }
-  while (lines.length < height) lines.push("");
-  return { lines, hits };
-}
-
-export function draftDetailLines(d, route, width, colors) {
-  const w = Math.max(10, width - 2);
-  // The mail itself sits indented under a shaded card of who sent it, apart from mly's own text.
-  const bw = Math.max(10, width - 4);
-  const card = (line) => colors.card(padEnd(" " + line, width));
+export function draftDetailLines(frame, d, route, columns, c) {
+  const w = Math.max(10, columns - 2);
   const out = [];
-  out.push(" " + spread(colors.brandBold("Reply draft"), colors.dim(`revision ${d.revision} · ${d.status}`), w));
-  if (d.error) for (const line of wrap(`Last attempt: ${d.error}`, w)) out.push(" " + colors.down(line));
-  out.push(rule(width, colors));
-  const field = (label, value) => labeled(label, value || colors.dim("(loading…)"), w).map((l) => " " + l);
-  out.push(...field("From:", route?.from));
-  out.push(...field("To:", route?.to));
-  if (d.cc.length) out.push(...field("Cc:", d.cc.join(", ")));
-  out.push(...field("Subject:", route?.subject || d.subject));
-  out.push(rule(width, colors));
-  for (const line of wrap(d.text || "(empty)", w)) out.push(" " + line);
-  out.push(rule(width, colors));
-  out.push(" " + colors.dim("This is the full text that will be sent."));
+  const say = (pieces) => out.push(toLine(frame, pieces, columns));
+  const rule = () => say([piece("─".repeat(Math.max(0, columns)), c.border)]);
+  say([piece(" "), ...spread([piece("Reply draft", c.accentBold)], [piece(`revision ${d.revision} · ${d.status}`, c.muted)], w)]);
+  if (d.error) for (const line of wrap(`Last attempt: ${d.error}`, w)) say([piece(` ${line}`, c.down)]);
+  rule();
+  const field = (label, value) => {
+    if (!value) return say([piece(` ${label.padEnd(9)}`), piece("(loading…)", c.muted)]);
+    for (const line of labeled(label, value, w)) say([piece(` ${line}`)]);
+  };
+  field("From:", route?.from);
+  field("To:", route?.to);
+  if (d.cc.length) field("Cc:", d.cc.join(", "));
+  field("Subject:", route?.subject || d.subject);
+  rule();
+  for (const line of wrap(d.text || "(empty)", w)) say([piece(` ${line}`)]);
+  rule();
+  say([piece(" This is the full text that will be sent.", c.muted)]);
   return out;
+}
+
+/** Lines in a ScrollArea whose offset the state keeps. */
+function scrolled(frame, rect, { id, label, lines, offset, onOffset, body }) {
+  ScrollArea.Root(frame, { id, label, total: lines.length, offset, onOffsetChange: (v) => onOffset(v) }, (root) => {
+    ScrollArea.Viewport(root, rect, (viewport) => {
+      drawLines(frame, viewport.rect, lines, viewport.api.offset());
+      body?.(viewport);
+    });
+  });
+}
+
+function reader(frame, rect, state, c, ui) {
+  const { lines, areas } = readerLines(frame, state.thread, rect.columns - 1, c, { showQuotes: state.showQuotes, canSend: state.canSend, links: state.threadLinks });
+  state.threadScrollMax = Math.max(0, lines.length - rect.rows);
+  const offset = Math.min(state.threadScroll, state.threadScrollMax);
+  scrolled(frame, rect, {
+    id: "reader", label: "Conversation", lines, offset, onOffset: (v) => ui.scrollReader(v),
+    body: (viewport) => {
+      // A link in the mail: a click shows where it really goes before it opens, like `o`.
+      const shown = areas.filter((a) => a.row >= offset && a.row < offset + viewport.rect.rows && a.x0 < viewport.rect.columns);
+      if (!shown.length) return;
+      Hotspot.Root(frame, { id: "links", label: "Links", onPress: (n) => ui.pressLink(Number(n)) }, (root) => {
+        shown.forEach((a, i) => {
+          const spot = { x: viewport.rect.x + a.x0, y: viewport.rect.y + a.row - offset, columns: Math.min(a.x1, viewport.rect.columns) - a.x0, rows: 1 };
+          state.linkHits.push({ y: spot.y, x0: spot.x, x1: spot.x + spot.columns, n: a.n });
+          Hotspot.Spot(root, spot, null, { value: String(a.n), label: `link ${a.n} #${i}` });
+        });
+      });
+    },
+  });
+}
+
+function draftDetail(frame, rect, state, c, ui) {
+  const d = state.drafts[state.draftSelected];
+  const lines = d ? draftDetailLines(frame, d, state.draftRoutes.get(d.id), rect.columns - 1, c) : [[], toLine(frame, [piece("  This draft is gone.", c.muted)], rect.columns)];
+  state.draftScrollMax = Math.max(0, lines.length - rect.rows);
+  scrolled(frame, rect, { id: "draft", label: "Draft", lines, offset: Math.min(state.draftScroll, state.draftScrollMax), onOffset: (v) => ui.scrollDraft(v) });
 }
 
 // ---------------------------------------------------------------------------
-// Modal
+// Dialogs
 
-function modalBox(modal, width, colors) {
-  const boxW = Math.min(width - 4, Math.max(40, Math.min(78, width - 8)));
-  const inner = boxW - 4;
+function modalLines(modal, inner, c) {
   const body = [];
-  if (modal.type === "confirm") {
-    for (const line of modal.lines || []) {
-      if (line === "") body.push("");
-      else if (line?.warn) for (const part of wrap(line.warn, inner)) body.push(colors.warnBold(part));
-      else if (typeof line === "object") body.push(...labeled(line.label, line.value, inner));
-      else for (const part of wrap(line, inner)) body.push(part);
-    }
-  } else if (modal.type === "input") {
-    body.push(colors.dim(modal.label || ""));
-    body.push(colors.bold(fit(modal.value, inner - 1)) + colors.brand("▏"));
-  } else if (modal.type === "choice") {
-    if (modal.label) for (const part of wrap(modal.label, inner)) body.push(colors.dim(part));
-    // Long lists show a window around the selection.
-    const room = 20;
-    const start = Math.max(0, Math.min(modal.selected - Math.floor(room / 2), modal.options.length - room));
-    if (start > 0) body.push(colors.dim(`  ↑ ${start} more`));
-    modal.options.slice(start, start + room).forEach((o, k) => {
-      const i = start + k;
-      const text = fit(o.label, inner - 2);
-      body.push(i === modal.selected ? colors.selected(padEnd(`› ${text}`, inner)) : `  ${text}`);
-    });
-    const after = modal.options.length - start - room;
-    if (after > 0) body.push(colors.dim(`  ↓ ${after} more`));
+  for (const line of modal.lines || []) {
+    if (line === "") body.push([]);
+    else if (line?.warn) for (const part of wrap(line.warn, inner)) body.push([piece(part, c.warnBold)]);
+    else if (typeof line === "object") for (const l of labeled(line.label, line.value, inner)) body.push([piece(l)]);
+    else for (const part of wrap(line, inner)) body.push([piece(part)]);
   }
-  const maxBody = 30;
-  const shown = body.length > maxBody ? [...body.slice(0, maxBody - 1), colors.dim(`… ${body.length - maxBody + 1} more lines`)] : body;
-  const titleColor = modal.danger ? colors.downBold : colors.brandBold;
-  const top = colors.border("╭─ ") + titleColor(fit(modal.title, boxW - 6)) + " " + colors.border("─".repeat(Math.max(0, boxW - 5 - cells(fit(modal.title, boxW - 6)))) + "╮");
-  const lines = [top];
-  for (const line of ["", ...shown, ""]) lines.push(colors.border("│ ") + padEnd(line, inner) + colors.border(" │"));
-  if (modal.hint) lines.push(colors.border("│ ") + padEnd(colors.dim(fit(modal.hint, inner)), inner) + colors.border(" │"));
-  lines.push(colors.border("╰" + "─".repeat(boxW - 2) + "╯"));
-  return { lines, boxW };
+  return body;
 }
 
-function overlay(base, modal, width, height, colors) {
-  const { lines, boxW } = modalBox(modal, width, colors);
-  const left = Math.max(0, Math.floor((width - boxW) / 2));
-  const topRow = Math.max(0, Math.floor((height - lines.length) / 2));
-  const out = base.slice();
-  lines.forEach((line, i) => {
-    const row = topRow + i;
-    if (row >= out.length) return;
-    out[row] = " ".repeat(left) + line;
+function modal(frame, state, c, ui) {
+  const m = state.modal;
+  const { columns, rows } = frame.rect;
+  const boxW = Math.max(10, Math.min(columns - 2, Math.max(40, Math.min(78, columns - 8))));
+  const inner = boxW - 4;
+  let body = [];
+  let fieldRows = 0;
+  if (m.type === "confirm") body = modalLines(m, inner, c);
+  else if (m.type === "input") {
+    body = [[piece(m.label || "", c.muted)]];
+    fieldRows = 1;
+  } else if (m.type === "choice") {
+    if (m.label) for (const part of wrap(m.label, inner)) body.push([piece(part, c.muted)]);
+    fieldRows = Math.min(m.options.length, 20);
+  }
+  const maxBody = Math.max(1, Math.min(30, rows - 6 - fieldRows));
+  if (body.length > maxBody) body = [...body.slice(0, maxBody - 1), [piece(`… ${body.length - maxBody + 1} more lines`, c.muted)]];
+  const height = Math.min(rows, body.length + fieldRows + (m.hint ? 1 : 0) + 4);
+  const rect = center(frame.rect, boxW, height);
+  Dialog.Root(frame, { id: "modal", label: m.title, title: ` ${truncate(m.title, boxW - 6)} `, open: true, onOpenChange: (open) => { if (!open) ui.modalKey({ name: "escape", text: "", alone: true }); } }, (root) => {
+    Dialog.Content(root, rect, (content) => {
+      const r = content.rect;
+      const x = r.x + 1;
+      let y = r.y + 1;
+      const room = r.columns - 2;
+      for (const line of body) {
+        if (y >= r.y + r.rows) break;
+        drawPieces(frame, x, y++, line, room);
+      }
+      if (m.type === "input") {
+        Input.Root(frame, {
+          id: "modal-input", label: m.title, value: m.value,
+          onValueChange: (v, details) => ui.modalInput(v, details),
+          onSubmit: (v) => ui.modalKey({ name: "enter", text: "", alone: true, value: v }),
+        }, (input) => Input.Field(input, { x, y: y++, columns: room, rows: 1 }));
+      } else if (m.type === "choice") {
+        const items = m.options.map((o, i) => ({ value: String(i), label: ` ${o.label}` }));
+        Listbox.Root(frame, {
+          id: "modal-choice", label: m.title, items, highlighted: String(m.selected), loop: false,
+          onHighlight: (v) => ui.modalChoose(Number(v), false), onValueChange: (v) => ui.modalChoose(Number(v), true),
+        }, (lb) => Listbox.Content(lb, { x, y, columns: room, rows: fieldRows }));
+        y += fieldRows;
+      } else {
+        KeyScope.Root(frame, { id: "modal-keys", label: m.title, onKey: (key) => ui.modalKey(key) }, (scope) => {
+          KeyScope.Area(scope, { x, y: r.y, columns: room, rows: r.rows });
+        });
+      }
+      if (m.hint && y < r.y + r.rows) drawPieces(frame, x, r.y + r.rows - 1, [piece(m.hint, c.muted)], room);
+    });
   });
-  return out;
 }
 
 // ---------------------------------------------------------------------------
 // Screens
 
-export function renderSignIn(state, width, height, colors = PLAIN) {
-  const lines = ["", `  ${colors.brandBold("Mailly")}`, ""];
-  const say = (text, paint = (t) => t) => { for (const l of wrap(text, Math.max(10, width - 4))) lines.push("  " + paint(l)); };
+function signIn(frame, state, c) {
+  const { columns } = frame.rect;
+  let y = 1;
+  const say = (value, style = {}) => { for (const l of wrap(value, Math.max(10, columns - 4))) drawPieces(frame, 2, y++, [piece(l, style)], columns - 4); };
+  drawPieces(frame, 2, y++, [piece("Mailly", c.accentBold)], columns - 4);
+  y++;
   if (state.signIn?.status === "waiting") {
     say("Finish signing in in your browser.");
-    say("If it didn't open, visit:", colors.dim);
-    lines.push("  " + colors.brand(clip(state.signIn.url || "", Math.max(10, width - 4))));
-    lines.push("");
-    say("q quits.", colors.dim);
+    say("If it didn't open, visit:", c.muted);
+    drawPieces(frame, 2, y++, [piece(state.signIn.url || "", c.accent)], columns - 4);
+    y++;
+    say("q quits.", c.muted);
   } else {
     say("Sign in to read and send your Mailly mail from this terminal.");
-    lines.push("");
-    say("Press Enter to sign in with your browser. mailly-tui asks to read mail, change drafts and read state, and send mail; it never asks to manage your workspace.", colors.dim);
-    lines.push("");
-    say("No browser here (SSH)? Set MAILLY_API_KEY instead.", colors.dim);
-    lines.push("");
-    say("q quits.", colors.dim);
+    y++;
+    say("Press Enter to sign in with your browser. mailly-tui asks to read mail, change drafts and read state, and send mail; it never asks to manage your workspace.", c.muted);
+    y++;
+    say("No browser here (SSH)? Set MAILLY_API_KEY instead.", c.muted);
+    y++;
+    say("q quits.", c.muted);
     if (state.signIn?.error) {
-      lines.push("");
-      say(state.signIn.error, colors.down);
+      y++;
+      say(state.signIn.error, c.down);
     }
   }
-  while (lines.length < height) lines.push("");
-  return { lines: lines.slice(0, height).map((l) => clip(l, width)), hits: [] };
 }
 
-export function renderScreen(state, width, height, colors = PLAIN) {
-  if (!state.signedIn) return renderSignIn(state, width, height, colors);
-  const head = header(state, width, colors);
-  const bodyH = Math.max(1, height - head.length - 1);
-  const top = head.length;
-  let body = [];
-  let hits = [];
-  const wide = width >= WIDE;
+/** Draws the whole screen for `state`. `ui` gets what keys and clicks on its parts mean. */
+export function drawScreen(frame, state, ui, colors = palette(true)) {
+  const c = colors;
+  state.now = state.now ?? Date.now();
+  if (!state.signedIn) return signIn(frame, state, c);
+  const { columns, rows } = frame.rect;
+  syncFocus(frame, state, columns >= WIDE);
+  header(frame, state, c, ui);
+  const body = { x: 0, y: 2, columns, rows: Math.max(1, rows - 3) };
+  const wide = columns >= WIDE;
   state.threadLinks = newLinks();
   state.linkHits = [];
-  /** Screen positions of the links in the reader, for clicks: [{ y, x0, x1, n }]. */
-  const linkHits = (lines, scroll, left, maxX) => {
-    lines.links?.forEach((row, i) => {
-      const y = top + i - scroll;
-      if (!row || y < top || y >= top + bodyH) return;
-      for (const a of row) if (a.x0 < maxX) state.linkHits.push({ y, x0: left + a.x0, x1: left + Math.min(a.x1, maxX), n: a.n });
-    });
-  };
-  const readerOpts = { showQuotes: state.showQuotes, canSend: state.canSend, links: state.threadLinks };
-
-  const listW = Math.max(40, Math.floor(width * 0.42));
+  const listW = Math.max(40, Math.floor(columns * 0.42));
   state.splitAt = wide ? listW : Infinity;
-  if (state.view === "inbox" && wide) {
-    const readerW = width - listW - 1;
-    const list = renderInboxList(state, listW, bodyH, colors, top);
-    const reader = readerLines(state.thread, readerW, colors, readerOpts);
-    const r = scrolled(reader, state.threadScroll, bodyH);
-    linkHits(reader, r.top, listW + 1, readerW);
-    state.threadScrollMax = r.max;
-    hits = list.hits;
-    body = list.lines.map((l, i) => padEnd(l, listW) + colors.border("│") + clip(r.view[i], readerW));
-  } else if (state.view === "inbox") {
-    const list = renderInboxList(state, width, bodyH, colors, top);
-    body = list.lines;
-    hits = list.hits;
-  } else if (state.view === "thread") {
-    const reader = readerLines(state.thread, width, colors, readerOpts);
-    const r = scrolled(reader, state.threadScroll, bodyH);
-    linkHits(reader, r.top, 0, width);
-    state.threadScrollMax = r.max;
-    body = r.view;
-  } else if (state.view === "drafts" && wide && state.drafts.length) {
-    const detailW = width - listW - 1;
-    const list = renderDraftList(state, listW, bodyH, colors, top);
-    const d = state.drafts[state.draftSelected];
-    const r = scrolled(d ? draftDetailLines(d, state.draftRoutes.get(d.id), detailW, colors) : [], state.draftScroll, bodyH);
-    state.draftScrollMax = r.max;
-    hits = list.hits;
-    body = list.lines.map((l, i) => padEnd(l, listW) + colors.border("│") + clip(r.view[i], detailW));
-  } else if (state.view === "drafts") {
-    const list = renderDraftList(state, width, bodyH, colors, top);
-    body = list.lines;
-    hits = list.hits;
-  } else if (state.view === "draft") {
-    const d = state.drafts[state.draftSelected];
-    const r = scrolled(d ? draftDetailLines(d, state.draftRoutes.get(d.id), width, colors) : ["", "  " + colors.dim("This draft is gone.")], state.draftScroll, bodyH);
-    state.draftScrollMax = r.max;
-    body = r.view;
-  }
+  const left = { ...body, columns: listW };
+  const right = { x: listW + 1, y: body.y, columns: columns - listW - 1, rows: body.rows };
+  const divider = () => { for (let y = body.y; y < body.y + body.rows; y++) text(frame, listW, y, "│", c.border); };
 
-  let lines = [...head, ...body.slice(0, bodyH), footer(state, width, colors)];
-  if (state.modal) {
-    lines = overlay(lines, state.modal, width, height, colors);
-    hits = [];
-    state.linkHits = [];
+  if (state.view === "inbox" && wide) {
+    inboxList(frame, left, state, c, ui);
+    divider();
+    reader(frame, right, state, c, ui);
+  } else if (state.view === "inbox") {
+    inboxList(frame, body, state, c, ui);
+  } else if (state.view === "thread") {
+    reader(frame, body, state, c, ui);
+  } else if (state.view === "drafts" && wide && state.drafts.length) {
+    draftList(frame, left, state, c, ui);
+    divider();
+    draftDetail(frame, right, state, c, ui);
+  } else if (state.view === "drafts") {
+    draftList(frame, body, state, c, ui);
+  } else if (state.view === "draft") {
+    draftDetail(frame, body, state, c, ui);
   }
-  return { lines: lines.slice(0, height).map((l) => clip(l, width)), hits };
+  footer(frame, state, c);
+  if (state.modal) modal(frame, state, c, ui);
 }

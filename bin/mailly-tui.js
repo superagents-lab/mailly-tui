@@ -26,6 +26,8 @@ Usage:
   mly status [--json]      Unread conversations and drafts waiting for you
   mly drafts [--json]      Reply drafts waiting for you to send
   mly open <thread_id>     Show a conversation in the mly that's already running
+  mly mcp                  MCP server that lets an agent look at and move around the running mly
+                           (it can never send, discard, edit or hand off)
   mly rex install          Add Mailly actions to Rex (Cmd+Shift+P, type "Mailly")
   mly rex uninstall        Remove them
 
@@ -154,6 +156,12 @@ async function main() {
     case "logout": {
       const res = await logout();
       console.log(!res.existed ? "Not signed in." : res.revoked ? "Signed out; this terminal's access is revoked." : "Signed out (removed the saved sign-in).");
+      return;
+    }
+    case "mcp": {
+      // An MCP server on stdin/stdout for an agent to look at the mly running in a terminal.
+      const { mlyAgentServer } = await import("../src/agent.js");
+      mlyAgentServer().serve();
       return;
     }
     case "doctor":

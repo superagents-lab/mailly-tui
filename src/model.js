@@ -1,7 +1,5 @@
 // Pure helpers between the API's JSON and what the screen shows: every string from an email goes
 // through cleanLine/cleanText here, so the views never touch raw mail. No I/O.
-import { bodyLines, parseBody } from "./markdown.js";
-import { PLAIN } from "./term.js";
 import { cleanLine, cleanText } from "./sanitize.js";
 
 export const PENDING_DRAFT = new Set(["pending", "failed", "sending"]);
@@ -84,15 +82,6 @@ export function messageView(m) {
     // Mail Mailly held as spam: the reason it gives, or true.
     held: m.folder === "quarantine" ? cleanLine(m.quarantine_reason) || true : false,
   };
-}
-
-/**
- * A body's Markdown as plain text, for quoting in a reply: laid out the way the reader shows it
- * (tables in columns, quotes kept), with the links listed by number under it.
- */
-export function readableBody(markdown, width = 72) {
-  const { lines, footnotes } = bodyLines(parseBody(cleanText(markdown)), width, PLAIN, { showQuotes: true });
-  return [...lines, ...(footnotes.length ? ["", ...footnotes] : [])].join("\n").trim();
 }
 
 /** Collapses each run of quoted (">") lines into one marker line. */
