@@ -110,6 +110,20 @@ No keys are bound by default. Add a line after the Mailly block, such as `rex.bi
 
 The inbox opens below the focused pane, so it gets the window's full width and shows the list and the mail side by side (that needs 100 columns). To open it on the right instead, add `split = "right"` to the `setup({ … })` call in the Mailly block.
 
+## Agents
+
+An agent can look at the mly you have open and move around in it, over MCP. Add this server to your agent (Claude Code, Codex, any MCP client):
+
+```sh
+claude mcp add mly -- mly mcp
+```
+
+It has two tools: `snapshot` (the screen as text, and the lists, tabs and dialogs with their state) and `act` (keys and component actions). It talks to the newest mly running as you on this computer, over a socket only you can open; if none is running it says so.
+
+An agent can switch lists, move through them, open a conversation, show a draft, scroll, search and narrow to an address. It can't send, discard or edit a draft, reply, write, open or copy a link, hand a conversation off, change read state, sign in or quit: those keys and dialogs are refused before they run, and mly checks again when the key arrives. In a confirmation an agent can only cancel. Opening a conversation marks it read as it does for you (unless you started mly with `--no-auto-read`).
+
+What an agent reads on the screen includes mail, which strangers write. For reading and drafting replies, an agent is better served by the Mailly MCP server or CLI; its drafts then show up under **Drafts** for you to send.
+
 ## Safety
 
 Mail is written by strangers. mailly-tui treats it that way:
@@ -117,7 +131,7 @@ Mail is written by strangers. mailly-tui treats it that way:
 - Everything from an email (body, subject, names, addresses, attachment names) is stripped of terminal control sequences before it's shown, so a message can't change your window title, write to your clipboard, fake a link or redraw the screen.
 - HTML mail is turned into text on your machine ([html-to-text](https://www.npmjs.com/package/html-to-text)): no scripts run and no images or other remote content load, so opening a mail doesn't tell the sender. Hidden preheaders and tracking pixels are dropped; tables of data are laid out in columns.
 - Every link is listed with the address it really goes to. When a link's words name one site and it goes to another, the real site is shown in warning colors right after it. `o` shows a link's full address before opening it, and only opens web and mailto links.
-- Mail is never passed to an agent by mailly-tui; only the conversation's ID is.
+- Mail is never passed to an agent by mailly-tui; only the conversation's ID is. An agent using `mly mcp` sees what's on the screen, and can't send or discard anything.
 
 ## Options
 

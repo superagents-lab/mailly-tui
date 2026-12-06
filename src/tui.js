@@ -7,6 +7,7 @@ import { AuthError, login, openBrowser, Session } from "./auth.js";
 import { register, watchCommands } from "./control.js";
 import { editText } from "./editor.js";
 import { runApp } from "tui";
+import { agentAllow, agentMayKey, mlyAgentServer } from "./agent.js";
 import { readableBody } from "./body.js";
 import {
   composeTemplate, draftRow, messageView, parseCompose, parseReply, PENDING_DRAFT,
@@ -257,6 +258,7 @@ export async function runTui(options = {}) {
     const options = [{ label: "All addresses", address: null }, ...list.map((a) => ({ label: cleanLine(a.address), address: { id: a.id, label: cleanLine(a.address) } }))];
     state.modal = {
       type: "choice",
+      agent: true,
       title: "Show mail sent to",
       options,
       selected: Math.max(0, options.findIndex((o) => (o.address?.id ?? null) === (state.address?.id ?? null))),
@@ -800,6 +802,7 @@ export async function runTui(options = {}) {
   function startSearch() {
     state.modal = {
       type: "input",
+      agent: true,
       title: "Search",
       label: "Sender, recipient or subject (bodies aren't searched). Empty clears.",
       value: state.query,
@@ -934,6 +937,7 @@ export async function runTui(options = {}) {
       draw();
     },
     pressLink(n) {
+      if (agentActing) return;
       const url = state.threadLinks?.list[n - 1];
       if (!url) return;
       if (state.view === "inbox") state.focus = "reader";
@@ -944,6 +948,7 @@ export async function runTui(options = {}) {
       const m = state.modal;
       if (!m) return false;
       const k = key.mouse !== undefined || key.event ? keyOf(key) : key;
+      if (agentActing && !agentMayKey(state, k)) return true;
       if (k.name === "interrupt") {
         quit();
         return true;
@@ -955,13 +960,13 @@ export async function runTui(options = {}) {
     },
     modalInput(value) {
       const m = state.modal;
-      if (!m) return;
+      if (!m || (agentActing && !m.agent)) return;
       m.value = m.digits ? value.replace(/\D/g, "").slice(0, 4) : value.slice(0, 200);
       draw();
     },
     modalChoose(index, commit) {
       const m = state.modal;
-      if (!m) return;
+      if (!m || (agentActing && !m.agent)) return;
       m.selected = index;
       if (commit) m.onKey?.({ name: "enter", alone: true });
       draw();
@@ -969,6 +974,8 @@ export async function runTui(options = {}) {
   };
 
   function handleKey(key) {
+    // A second check behind the agent server's: nothing an agent presses can send or discard.
+    if (agentActing && !agentMayKey(state, key)) return true;
     if (key.name === "interrupt") {
       quit();
       return true;
@@ -1101,13 +1108,25 @@ export async function runTui(options = {}) {
   }
 
   // ---- start -----------------------------------------------------------------
+  // Agents use a running mly through `mly mcp` (tui's agent server): they can look and move
+  // around, never send, discard, edit or hand off. `agentActing` is true while an agent's steps run.
+  let agentActing = false;
+  const agent = mlyAgentServer(agentAllow({
+    getState: () => state,
+    keyOf,
+    onStep: () => {
+      if (agentActing) return;
+      agentActing = true;
+      queueMicrotask(() => { agentActing = false; });
+    },
+  }));
   const view = (frame) => {
     state.now = Date.now();
     if (state.toast && state.now > state.toast.until) state.toast = null;
     drawScreen(frame, state, ui, colors);
   };
   function start() {
-    app = runApp({ view, keys: (key) => handleKey(keyOf(key)), mouse: true, theme: colors.theme });
+    app = runApp({ view, keys: (key) => handleKey(keyOf(key)), mouse: true, theme: colors.theme, agent });
     // Ctrl+C that nothing took ends mly the way q does; an app stopped for the editor comes back.
     app.done().then((code) => {
       if (!editing && code !== 0) quit(0);
