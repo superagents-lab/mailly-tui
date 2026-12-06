@@ -6,7 +6,7 @@ The command is `mly`.
 
 ## Install
 
-Needs Node.js 20.19 or later.
+Needs Node.js 24 or later.
 
 ```sh
 npm install --global mailly-tui
@@ -29,14 +29,14 @@ Four lists along the top, switched with `1` to `4` or a click:
 
 `To: all addresses ▾` at the right of the tabs (or `i`) narrows the lists to mail sent to one of your addresses.
 
-In a wide terminal (100 columns or more) the selected conversation shows beside the list; in a narrow one, `Enter` opens it full screen. A conversation shows its oldest message first, with the sender on a shaded card. Quoted text is folded; `z` shows it. HTML formatting is shown as terminal styles, tables as columns, images as short placeholders, and links as numbered text (`[3]`) you open with a click or `o`, which first shows where the link really goes. A link whose words name another site than it goes to is flagged in place.
+In a wide terminal (100 columns or more) the selected conversation shows beside the list; in a narrow one, `Enter` opens it full screen. A conversation shows its oldest message first, with the sender on a shaded card. Quoted text is folded; `z` shows it. HTML formatting is shown as terminal styles, tables as columns (squeezed into the pane when they are wider than it), images as short placeholders, and links as numbered text (`[3]`) you open with a click or `o`, which first shows where the link really goes. A link whose words name another site than it goes to is flagged in place.
 
 New mail appears as it arrives.
 
 | Key | Does |
 | --- | --- |
 | `↑` `↓` / `j` `k` | Move, or scroll a conversation |
-| Wheel | Scroll whatever is under the pointer (it never changes which conversation is selected) |
+| Wheel | Scroll whatever is under the pointer: over the list it moves through it as the arrow keys do |
 | `Enter` / click | Open. Only a click on the list selects or opens a conversation; a click in the mail beside it just moves the keys there |
 | `Esc` | Back |
 | `/` | Search senders, recipients and subjects (bodies aren't searched) |
@@ -132,6 +132,8 @@ Mail is written by strangers. mailly-tui treats it that way:
 `MAILLY_TUI_HOME` moves the sign-in and state (default `~/.config/mailly-tui`).
 
 ## Development
+
+mailly-tui draws with [tui](https://github.com/vercel-labs/tui) (Vercel Labs, experimental): `runApp` runs the screen, and its Tabs, Listbox, ScrollArea, Dialog and Input components are the lists, the open mail and the dialogs. Mail bodies are laid out by tui's Markdown component, after `src/markdown.js` has turned every link into words and a number, so the component never makes a clickable terminal link out of mail.
 
 ```sh
 git clone https://github.com/superagents-lab/mailly-tui.git

@@ -7,7 +7,8 @@ import { register, runningCount, sendCommand, watchCommands } from "../src/contr
 import { editorCommand, editText } from "../src/editor.js";
 import { removeBlock, renderBlock, upsertBlock } from "../src/install.js";
 import { otherPanes, typeInto } from "../src/rex.js";
-import { parseKeys } from "../src/tui.js";
+import { createKeyReader } from "tui";
+import { keyOf } from "../src/tui.js";
 
 test("a running mly picks up `mly open` and nothing else", async () => {
   const env = { MAILLY_TUI_HOME: mkdtempSync(join(tmpdir(), "mly-ctl-")) };
@@ -64,9 +65,18 @@ test("hand-off lists only other terminal panes in this window and never presses 
   assert.deepEqual(sent, ["send", "-b", "agent", "line one line two "]);
 });
 
-test("keys, wheel and clicks parse", () => {
-  assert.deepEqual(parseKeys("j\x1b[A\r\x1b"), [{ name: "text", text: "j" }, { name: "up" }, { name: "enter" }, { name: "escape" }]);
-  assert.deepEqual(parseKeys("\x1b[<0;5;7M\x1b[<64;1;1M"), [{ name: "click", x: 4, y: 6 }, { name: "wheel-up", x: 0, y: 0 }]);
+test("keys, wheel and clicks reach mly's handlers as it reads them", () => {
+  const reader = createKeyReader();
+  const read = (data) => reader.read(data).map(keyOf).map(({ name, text, x, y }) => ({ name, ...(text ? { text } : {}), ...(x != null ? { x, y } : {}) }));
+  assert.deepEqual([...read("j"), ...read("\x1b[A"), ...read("\r"), ...read("\x03")], [{ name: "text", text: "j" }, { name: "up" }, { name: "enter" }, { name: "interrupt" }]);
+  assert.deepEqual([...read("\x1b[<0;5;7M"), ...read("\x1b[<64;1;1M")], [{ name: "click", x: 4, y: 6 }, { name: "wheel-up", x: 0, y: 0 }]);
+});
+
+test("an Enter inside a paste never counts as pressing Enter", () => {
+  const keys = createKeyReader().read("\x1b[200~looks fine\r\x1b[201~").map(keyOf);
+  assert.ok(!keys.some((k) => k.name === "enter" && k.alone !== false), JSON.stringify(keys));
+  const burst = createKeyReader().read("y\r").map(keyOf);
+  assert.ok(burst.every((k) => k.alone === false), "keys that arrive together aren't presses of their own");
 });
 
 test("the Rex block points at Node's stable symlink, not a versioned directory", async () => {

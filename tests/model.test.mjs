@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readableBody } from "../src/body.js";
 import {
   collapseQuotes, composeTemplate, draftRow, formatWhen, messageView, parseCompose, parseReply,
-  readableBody, replyAnchor, replyRoute, replyTemplate, reSubject, threadRow,
+  replyAnchor, replyRoute, replyTemplate, reSubject, threadRow,
 } from "../src/model.js";
 import { fixtureData } from "./fixtures/mock-api.mjs";
 

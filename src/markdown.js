@@ -1,11 +1,10 @@
 // Mail bodies as the terminal shows them. HTML mail is turned into Markdown first (html.js); this
-// reads that Markdown into blocks of styled spans (parseBody), then lays them out at a width
-// (bodyLines). Data tables arrive as one TABLE_MARK line and are laid out in columns, or as
-// "Header: value" lines when the pane is too narrow for them. Links become numbered footnotes so long tracking URLs don't flood the text, and a link
-// whose words name a different site than it goes to is flagged in place. Images collapse into short
-// placeholders. Input must already be clean (cleanText): this module adds styling, never escapes
-// from the mail.
-import { cells } from "./term.js";
+// reads that Markdown into blocks of styled spans (parseBody), then writes it back as safe Markdown
+// (mailMarkdown) for tui's Markdown component to lay out. Data tables arrive as one TABLE_MARK line
+// and become a Markdown table. Links become numbered footnotes so long tracking URLs don't flood the
+// text, and a link whose words name a different site than it goes to is flagged in place. Images
+// collapse into short placeholders. Input must already be clean (cleanText): this module adds
+// structure, never escapes from the mail.
 
 // ---------------------------------------------------------------------------
 // Inline Markdown → spans
@@ -287,7 +286,29 @@ export function shortUrl(url) {
 }
 
 // ---------------------------------------------------------------------------
-// Layout
+// ---------------------------------------------------------------------------
+// Safe Markdown for tui's createMarkdown
+//
+// The reader lays mail out with tui's Markdown component. That component turns `[words](url)` and
+// `<scheme:…>` into terminal hyperlinks (OSC 8) for any scheme, which would hide where a link goes
+// and open it on a click. So mail never reaches it as written: it is parsed here (parseBody), and
+// written back with every ASCII punctuation character escaped and every link replaced by its words
+// and a footnote number. What comes out has no link syntax left in it, only text, emphasis and
+// block structure.
+
+/**
+ * Marks mly puts around a link's words and number, and around a warning, so the reader can color
+ * them and knows where on screen each link is. They take no room on screen, so the layout is the
+ * same with them, and they never come from mail: escapeMarkdown drops them.
+ */
+export const LINK_OPEN = "\u2061";
+export const LINK_CLOSE = "\u2062";
+export const WARN_OPEN = "\u2063";
+export const WARN_CLOSE = "\u2064";
+export const MARKS = /[\u2061-\u2064]/g;
+
+/** Text, escaped so tui's Markdown reads every character of it as itself. */
+export const escapeMarkdown = (text) => String(text ?? "").replace(MARKS, "").replace(/[!-/:-@[-`{-~]/g, "\\$&");
 
 const imageLabel = (images) => {
   const named = images.filter((x) => !GENERIC_ALT.test(x.alt) && !/\.(png|jpe?g|gif|webp|svg)$/i.test(x.alt));
@@ -295,23 +316,28 @@ const imageLabel = (images) => {
   return `[${images.length} images]`;
 };
 
-/** Rendered lines that carry, in `.areas`, where links sit on each of them. */
-const rowsOf = () => Object.assign([], { areas: [] });
-const put = (target, rows) => {
-  for (let i = 0; i < rows.length; i++) {
-    target.push(rows[i]);
-    target.areas.push(rows.areas?.[i] || []);
-  }
-};
+/** A run of escaped text with its emphasis, unless the text holds the marker's own character. */
+function styled(span, text) {
+  let out = escapeMarkdown(text);
+  if (!out.trim()) return out;
+  const lead = /^\s*/.exec(out)[0];
+  const tail = /\s*$/.exec(out)[0];
+  let core = out.trim();
+  const wrapIn = (marker) => {
+    if (!core.includes(marker[0])) core = `${marker}${core}${marker}`;
+  };
+  if (span.strike) wrapIn("~~");
+  if (span.italic) wrapIn("_");
+  if (span.bold) wrapIn("**");
+  return lead + core + tail;
+}
 
 /**
- * Lays blocks out at `width`. `links` numbers links across calls (pass the same object for every
- * message in a thread so numbers don't repeat): { list: [url], index: Map(url → n) }.
- * Returns { lines, footnotes, areas } where footnotes are the numbers this body used, in order, and
- * areas[i] lists where links sit on lines[i]: [{ x0, x1, n }] in cells, so a click can open link n.
+ * Lays blocks out as safe Markdown. `links` numbers links across calls (pass the same object for
+ * every message in a thread so numbers don't repeat): { list: [url], index: Map(url → n), claims }.
+ * Returns { source, used }: the Markdown, and the link numbers it used, in order.
  */
-export function bodyLines(blocks, width, colors, { showQuotes = false, links = newLinks() } = {}) {
-  const lines = rowsOf();
+export function mailMarkdown(blocks, { showQuotes = false, links = newLinks() } = {}) {
   const used = [];
   const number = (url) => {
     if (!links.index.has(url)) {
@@ -323,46 +349,24 @@ export function bodyLines(blocks, width, colors, { showQuotes = false, links = n
     return n;
   };
 
-  /** Spans → styled words, with footnote marks and warnings added. */
-  const words = (spans, base = {}) => {
-    const out = [];
-    // Text with no space between it and the word before (a style change mid-word, a closing quote
-    // after bold text) joins that word, so a line never breaks inside it.
-    // `link` is the number of the link this text belongs to, so a click on it can open that link.
-    const add = (text, paint, link) => {
-      for (const tok of String(text).match(/\s+|[^\s]+/gu) || []) {
-        const last = out.at(-1);
-        if (/^\s+$/.test(tok)) out.push({ space: true });
-        else if (last && !last.space) last.parts.push({ text: tok, paint, link });
-        else out.push({ parts: [{ text: tok, paint, link }] });
-      }
-    };
-    /** A footnote mark goes right after the link's last word, even when the link text ended in a space. */
-    const glue = (text, paint, link) => {
-      while (out.at(-1)?.space) out.pop();
-      add(text, paint, link);
-    };
+  const inline = (spans) => {
+    let out = "";
     let i = 0;
     while (i < spans.length) {
       const span = spans[i];
       if (span.link && !/^mailto:/i.test(span.link)) {
-        // A run of spans with the same link is one link.
+        // A run of spans with the same link is one link: its words, then its number.
         let j = i;
         const run = [];
         while (j < spans.length && spans[j].link === span.link) run.push(spans[j++]);
         const label = run.map((x) => (x.image ? imageLabel([x]) : x.text)).join("").replace(/\s+/g, " ").trim();
         const n = number(span.link);
-        for (const x of run) {
-          if (x.image) add(imageLabel([x]), colors.dim, n);
-          else add(x.text, (t) => colors.brand(x.strike ? colors.strike(x.bold ? colors.bold(t) : t) : x.bold ? colors.bold(t) : t), n);
-        }
-        if (!label) add(`link`, colors.brand, n);
-        glue(`[${n}]`, colors.dim, n);
+        const words = run.map((x) => (x.image ? escapeMarkdown(imageLabel([x])) : styled(x, x.text))).join("").replace(/\s+$/, "");
+        out += LINK_OPEN + (label ? words : "link") + escapeMarkdown(`[${n}]`) + LINK_CLOSE;
         const claimed = claimedHost(label);
         const host = hostOf(span.link);
         if (claimed && host && !sameSite(host, claimed)) {
-          add(" ", null);
-          add(`(goes to ${host})`, colors.warnBold, n);
+          out += " " + WARN_OPEN + escapeMarkdown(`(goes to ${host})`) + WARN_CLOSE;
           links.claims?.set(n, claimed);
         }
         i = j;
@@ -371,9 +375,9 @@ export function bodyLines(blocks, width, colors, { showQuotes = false, links = n
       if (span.link) {
         // mailto: show the address the words stand for when they differ.
         const text = span.image ? imageLabel([span]) : span.text;
-        add(text, colors.brand);
+        out += styled(span, text);
         const address = span.link.replace(/^mailto:/i, "").split("?")[0];
-        if (text.trim() !== address) add(` <${address}>`, colors.dim);
+        if (text.trim() !== address) out += escapeMarkdown(` <${address}>`);
         i++;
         continue;
       }
@@ -381,270 +385,106 @@ export function bodyLines(blocks, width, colors, { showQuotes = false, links = n
         let j = i;
         const run = [];
         while (j < spans.length && spans[j].image && !spans[j].link) run.push(spans[j++]);
-        add(imageLabel(run), colors.dim);
+        out += escapeMarkdown(imageLabel(run));
         i = j;
         continue;
       }
-      const style = base.paint && (span.bold || !span.italic) ? base.paint
-        : span.code ? colors.dim
-          : span.bold && span.italic ? (t) => colors.bold(colors.italic(t))
-            : span.bold ? colors.bold
-              : span.italic ? colors.italic : base.paint;
-      const paint = span.strike ? (t) => colors.strike(style ? style(t) : t) : style;
-      add(span.text, paint);
+      out += span.code ? escapeMarkdown(span.text) : styled(span, span.text);
       i++;
     }
-    return out;
+    return out.trim();
   };
 
-  /** Word-wraps styled words; continuation lines start with `hang`. */
-  const flow = (ws, first, hang, max) => {
-    const rows = rowsOf();
-    let row = [];
-    // Where link n sits on the row being built; touching or one-space-apart pieces join up.
-    const mark = (x0, x1, n) => {
-      if (!n || x1 <= x0) return;
-      const last = row.at(-1);
-      if (last && last.n === n && x0 <= last.x1 + 1) last.x1 = x1;
-      else row.push({ x0, x1, n });
-    };
-    const next = () => {
-      rows.push(line);
-      rows.areas.push(row);
-      row = [];
-    };
-    // Indents give way in very narrow panes rather than push text past the edge.
-    if (cells(first.replace(/\x1b\[[0-9;]*m/g, "")) > max / 2) first = "";
-    if (cells(hang.replace(/\x1b\[[0-9;]*m/g, "")) > max / 2) hang = "";
-    let line = first;
-    let used = cells(first.replace(/\x1b\[[0-9;]*m/g, ""));
-    const start = used;
-    const hangW = cells(hang.replace(/\x1b\[[0-9;]*m/g, ""));
-    const room = Math.max(1, max);
-    let pendingSpace = false;
-    const paintPart = (p, text) => (p.paint ? p.paint(text) : text);
-    for (const w of ws) {
-      if (w.space) { pendingSpace = used > start; continue; }
-      const tw = w.parts.reduce((n, p) => n + cells(p.text), 0);
-      const gap = pendingSpace ? 1 : 0;
-      pendingSpace = false;
-      if (used + gap + tw > room && used > start && hangW + tw <= room) {
-        next();
-        line = hang;
-        used = hangW;
-      } else if (gap) {
-        line += " ";
-        used += 1;
-      }
-      // Lay the word out character by character only when it can't fit a line (a URL, long CJK).
-      for (const p of w.parts) {
-        if (used + cells(p.text) <= room) {
-          line += paintPart(p, p.text);
-          mark(used, used + cells(p.text), p.link);
-          used += cells(p.text);
-          continue;
-        }
-        let chunk = "";
-        let from = used;
-        for (const ch of p.text) {
-          const cw = cells(ch);
-          if (used + cw > room && used > hangW) {
-            line += paintPart(p, chunk);
-            mark(from, used, p.link);
-            next();
-            line = hang;
-            used = hangW;
-            from = used;
-            chunk = "";
-          }
-          chunk += ch;
-          used += cw;
-        }
-        line += paintPart(p, chunk);
-        mark(from, used, p.link);
-      }
-    }
-    next();
-    return rows;
-  };
-
-  const visible = (text) => cells(text.replace(/\x1b\[[0-9;]*m/g, ""));
-  /** Width of styled words laid on one line. */
-  const natural = (ws) => {
-    let w = 0;
-    let space = false;
-    for (const x of ws) {
-      if (x.space) { space = w > 0; continue; }
-      w += (space ? 1 : 0) + x.parts.reduce((n, p) => n + cells(p.text), 0);
-      space = false;
-    }
-    return w;
-  };
-  const NUMERIC = /^[-+(]?[$€£¥]?\s?[\d.,]+\s?[%KMBkmb]?\)?$|^[—–-]$/;
-  const GAP = 2;
-
-  /** A data table: columns when they fit the pane, else one "Header: value" line per cell. */
   const table = (rows) => {
-    const out = rowsOf();
     const ncols = Math.max(...rows.map((r) => r.cells.reduce((n, c) => n + c.span, 0)));
-    // Each cell: its column, and its lines as styled words.
-    const grid = rows.map((r) => {
-      let x = 0;
-      return r.cells.map((c) => {
-        const cell = { x, span: c.span, lines: c.lines.map((spans) => words(spans, r.head ? { paint: colors.bold } : {})) };
-        cell.text = c.lines.map((spans) => spans.map((p) => p.text || "").join("")).join(" ").trim();
-        x += c.span;
-        return cell;
-      });
-    });
-    const widths = Array(ncols).fill(0);
-    const numeric = Array(ncols).fill(true);
-    grid.forEach((row, i) => {
-      for (const c of row) {
-        if (c.span !== 1) continue;
-        widths[c.x] = Math.max(widths[c.x], ...c.lines.map(natural), 0);
-        if (!rows[i].head && c.text && !NUMERIC.test(c.text)) numeric[c.x] = false;
+    const line = (cells) => `| ${cells.join(" | ")} |`;
+    const rowCells = (r) => {
+      const out = [];
+      for (const c of r.cells) {
+        out.push(c.lines.map(inline).join(" ").replace(/\|/g, "\\|"));
+        for (let k = 1; k < c.span && out.length < ncols; k++) out.push("");
       }
-    });
-    const shown = widths.map((w) => w > 0);
-    const gaps = () => GAP * Math.max(0, shown.filter(Boolean).length - 1);
-    let total = widths.reduce((a, b) => a + b, 0) + gaps();
-    const least = widths.map((w) => Math.min(w, 10));
-    while (total > width) {
-      let widest = -1;
-      widths.forEach((w, x) => { if (w > least[x] && (widest < 0 || w > widths[widest])) widest = x; });
-      if (widest < 0) break;
-      widths[widest]--;
-      total--;
-    }
-
-    if (total <= width) {
-      const room = (c) => {
-        let w = 0;
-        let count = 0;
-        for (let x = c.x; x < Math.min(ncols, c.x + c.span); x++) if (shown[x]) { w += widths[x]; count++; }
-        return w + GAP * Math.max(0, count - 1);
-      };
-      const headEnd = rows.findIndex((r) => !r.head);
-      grid.forEach((row, i) => {
-        const laid = row.map((c) => {
-          const w = room(c);
-          const laidOut = rowsOf();
-          if (w > 0) for (const ws of c.lines) put(laidOut, flow(ws, "", "", w));
-          return { c, w, lines: laidOut };
-        });
-        const height = Math.max(1, ...laid.map((l) => l.lines.length));
-        for (let k = 0; k < height; k++) {
-          let line = "";
-          let at = 0;
-          const lineAreas = [];
-          for (const l of laid) {
-            if (!l.w) continue;
-            // Columns the row has no cell for are left empty.
-            let start = 0;
-            for (let x = 0; x < l.c.x; x++) if (shown[x]) start += widths[x] + GAP;
-            if (start > at) line += " ".repeat(start - at);
-            const text = l.lines[k] ?? "";
-            const pad = Math.max(0, l.w - visible(text));
-            const right = l.c.span === 1 && numeric[l.c.x] && !rows[i].head;
-            line += right ? " ".repeat(pad) + text : text + " ".repeat(pad);
-            const shift = start + (right ? pad : 0);
-            for (const a of l.lines.areas[k] || []) lineAreas.push({ x0: a.x0 + shift, x1: a.x1 + shift, n: a.n });
-            at = start + l.w;
-          }
-          out.push(line.replace(/ +$/, ""));
-          out.areas.push(lineAreas);
-        }
-        if (i + 1 === headEnd && headEnd > 0) put(out, [colors.border("─".repeat(Math.min(width, total)))]);
-      });
-      return out;
-    }
-
-    // Too wide: each row as lines of "Header: value", or "a · b · c" when there is no header row.
-    const header = rows[0].head ? grid[0] : null;
-    const label = (x) => header?.find((c) => x >= c.x && x < c.x + c.span)?.text || "";
-    grid.slice(header ? 1 : 0).forEach((row, i) => {
-      if (i) put(out, [""]);
-      const filled = row.filter((c) => c.text);
-      if (header && filled.length > 1) {
-        for (const c of filled) {
-          const name = label(c.x);
-          const ws = [...(name ? words([{ text: `${name}: ` }], { paint: colors.dim }) : []), ...c.lines.flatMap((l) => [...l, { space: true }])];
-          put(out, flow(ws, "", "  ", width));
-        }
-      } else {
-        const ws = [];
-        filled.forEach((c, k) => {
-          if (k) ws.push({ space: true }, { parts: [{ text: "·", paint: colors.dim }] }, { space: true });
-          ws.push(...c.lines.flatMap((l) => [...l, { space: true }]));
-        });
-        put(out, flow(ws, "", "  ", width));
-      }
-    });
-    return out;
+      while (out.length < ncols) out.push("");
+      return out.slice(0, ncols);
+    };
+    const all = rows.map(rowCells);
+    // Markdown tables need a header row: the mail's own, or the first row.
+    const [head, ...body] = all;
+    return [line(head), line(Array(ncols).fill("---")), ...body.map(line)];
   };
 
-  let quoteRun = 0;
+  const out = [];
+  // Mail relies on its line breaks: lines of one paragraph end in a hard break.
+  let paragraph = [];
+  const endParagraph = () => {
+    if (paragraph.length) out.push(paragraph.join("  \n"), "");
+    paragraph = [];
+  };
+  let quoteRun = [];
   const flushQuotes = () => {
-    if (quoteRun && !showQuotes) put(lines, flow(words([{ text: `… ${quoteRun} quoted line${quoteRun === 1 ? "" : "s"} (z shows them)` }], { paint: colors.dim }), "", "", width));
-    quoteRun = 0;
+    if (!quoteRun.length) return;
+    endParagraph();
+    if (showQuotes) out.push(quoteRun.map((q) => `> ${q}`).join("  \n"), "");
+    else out.push(`_${escapeMarkdown(`… ${quoteRun.length} quoted line${quoteRun.length === 1 ? "" : "s"} (z shows them)`)}_`, "");
+    quoteRun = [];
   };
   for (const block of blocks) {
     if (block.type === "quote") {
-      quoteRun++;
-      if (showQuotes) put(lines, flow(words(block.spans, { paint: colors.dim }), colors.border("│ "), colors.border("│ "), width));
+      endParagraph();
+      quoteRun.push(inline(block.spans));
       continue;
     }
     flushQuotes();
     switch (block.type) {
       case "gap":
-        if (lines.length && lines.at(-1) !== "") put(lines, [""]);
+        endParagraph();
         break;
-      case "table":
-        put(lines, table(block.rows));
-        break;
-      case "rule":
-        put(lines, [colors.border("─".repeat(Math.min(width, 24)))]);
-        break;
-      case "code":
-        put(lines, flow([{ parts: [{ text: block.text, paint: colors.dim }] }], "  ", "  ", width));
-        break;
-      case "images":
-        put(lines, flow(words(block.images), "", "", width));
+      case "text":
+        paragraph.push(inline(block.spans));
         break;
       case "heading":
-        put(lines, flow(words(block.spans, { paint: colors.brandBold }), "", "", width));
+        endParagraph();
+        out.push(`${"#".repeat(Math.min(6, block.level))} ${inline(block.spans)}`, "");
         break;
       case "item": {
-        const indent = "  ".repeat(block.depth);
-        const marker = `${block.marker} `;
-        put(lines, flow(words(block.spans), indent + colors.dim(marker), indent + " ".repeat(cells(marker)), width));
+        endParagraph();
+        const marker = block.marker === "•" ? "-" : block.marker;
+        const text = inline(block.spans);
+        // Items of one list stay together; the blank line after a list ends it.
+        if (out.length && out.at(-1) === "" && /^\s*([-*+]|\d{1,3}[.)]) /.test(out.at(-2) ?? "")) out.pop();
+        out.push(`${"  ".repeat(block.depth)}${marker} ${text}`, "");
         break;
       }
+      case "rule":
+        endParagraph();
+        out.push("---", "");
+        break;
+      case "code":
+        // Code lines go out as written, inside a fence: parseBody never lets a fence line be one.
+        endParagraph();
+        if (out.at(-2) === "```") out.splice(-2, 2);
+        else out.push("```");
+        out.push(block.text.replace(MARKS, ""), "```", "");
+        break;
+      case "images":
+        paragraph.push(block.images.some((x) => x.link) ? inline(block.images) : escapeMarkdown(imageLabel(block.images)));
+        break;
+      case "table":
+        endParagraph();
+        out.push(...table(block.rows), "");
+        break;
       default:
-        put(lines, flow(words(block.spans), "", "", width));
+        break;
     }
   }
   flushQuotes();
-  while (lines.at(-1) === "") {
-    lines.pop();
-    lines.areas.pop();
-  }
+  endParagraph();
+  return { source: out.join("\n").replace(/\n+$/, ""), used };
+}
 
-  const footnotes = used.map((n) => {
-    const url = links.list[n - 1];
-    const mark = `[${n}] `;
-    const shown = shortUrl(url);
-    const host = hostOf(url);
-    const room = Math.max(4, width - cells(mark));
-    const fitted = cells(shown) > room ? [...shown].reduce((acc, ch) => (cells(acc + ch) < room ? acc + ch : acc), "") + "…" : shown;
-    const at = host ? fitted.indexOf(host) : -1;
-    const painted = at >= 0
-      ? colors.dim(fitted.slice(0, at)) + fitted.slice(at, at + host.length) + colors.dim(fitted.slice(at + host.length))
-      : colors.dim(fitted);
-    return colors.dim(mark) + painted;
-  });
-  return { lines: [...lines], footnotes, areas: lines.areas, used };
+/** The links a body used, as reply quotes list them: "[1] example.com/x". */
+export function footnotes(used, links) {
+  return used.map((n) => `[${n}] ${shortUrl(links.list[n - 1])}`);
 }
 
 /** Links numbered across a thread; claims: n → the site a link's words name when it goes elsewhere. */

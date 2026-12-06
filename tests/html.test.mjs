@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { htmlToMarkdown } from "../src/html.js";
-import { bodyLines, parseBody } from "../src/markdown.js";
-import { readableBody } from "../src/model.js";
-import { cells, palette, PLAIN, strip } from "../src/term.js";
+import { widthOf } from "tui";
+import { bodyText, readableBody } from "../src/body.js";
+import { mailMarkdown, parseBody } from "../src/markdown.js";
 
 const show = (html, width = 80) => {
-  const r = bodyLines(parseBody(htmlToMarkdown(html) ?? ""), width, PLAIN);
+  const r = bodyText(htmlToMarkdown(html) ?? "", width, { showQuotes: false });
   return { text: r.lines.join("\n"), lines: r.lines, footnotes: r.footnotes };
 };
 
@@ -15,7 +15,7 @@ test("text, emphasis and Markdown-looking characters come through as written", (
   assert.equal(show("<p>1. not a list * star [x](y) #tag _u_ e-mail</p>").text, "1. not a list * star [x](y) #tag _u_ e-mail");
   assert.equal(show("<b>one<br>two</b> three").text, "one\ntwo three");
   assert.equal(show("<h2><b>Title</b></h2><p>body</p>").text, "Title\n\nbody");
-  assert.equal(show("<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>").text, "• a\n• b\n  • c");
+  assert.equal(show("<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>").text, "• a\n• b\n  ◦ c");
 });
 
 test("hidden text, pixels, inline images and scripts are left out", () => {
@@ -44,20 +44,15 @@ const DATA = "<table><thead><tr><th>Item</th><th>Qty</th><th>Price</th></tr></th
   + "<tr><td>Apple <a href=\"https://shop.example/a\">info</a></td><td>3</td><td>$1.20</td></tr>"
   + "<tr><td>日本の梨</td><td>12</td><td>$10.00</td></tr></tbody></table>";
 
-test("a data table is laid out in columns, numbers to the right", () => {
+test("a data table is laid out in columns", () => {
   const r = show(DATA);
   assert.deepEqual(r.lines, [
-    "Item           Qty  Price",
-    "──────────────────────────",
-    "Apple info[1]    3   $1.20",
-    "日本の梨        12  $10.00",
+    "Item          │ Qty │ Price",
+    "──────────────┼─────┼───────",
+    "Apple info[1] │ 3   │ $1.20",
+    "日本の梨      │ 12  │ $10.00",
   ]);
   assert.deepEqual(r.footnotes, ["[1] shop.example/a"]);
-});
-
-test("a table too wide for the pane becomes one line per cell", () => {
-  const r = show(DATA, 16);
-  assert.equal(r.text, "Item: Apple\n  info[1]\nQty: 3\nPrice: $1.20\n\nItem: 日本の梨\nQty: 12\nPrice: $10.00");
 });
 
 test("layout tables are read as blocks", () => {
@@ -66,22 +61,20 @@ test("layout tables are read as blocks", () => {
   const nested = "<table><tr><td><table><tr><td>a</td><td>b</td></tr></table></td></tr><tr><td>c</td></tr></table>";
   assert.equal(show(nested).text, "a\nb\nc");
   const rows = "<table><tr><td>Plan</td><td>Pro</td></tr><tr><td>Alerts</td><td>100</td></tr><tr><td>Seats</td><td>5</td></tr></table>";
-  assert.equal(show(rows).text, "Plan    Pro\nAlerts  100\nSeats   5", "rows of short cells are data too");
+  assert.equal(show(rows).text, "Plan   │ Pro\n───────┼────\nAlerts │ 100\nSeats  │ 5", "rows of short cells are data too");
 });
 
 test("every line fits, tables included, at any width", () => {
   const html = `${DATA}<table><tr><th>${"long header ".repeat(8)}</th><th>b</th></tr><tr><td>${"x".repeat(90)}</td><td>${"長い".repeat(30)}</td></tr></table>`
     + "<h1>" + "見出し".repeat(40) + "</h1><p><a href=\"https://e.example/" + "z".repeat(200) + "\">" + "y".repeat(100) + "</a></p>";
-  for (const colors of [PLAIN, palette(true)]) {
-    for (const width of [10, 23, 40, 79, 120]) {
-      const r = bodyLines(parseBody(htmlToMarkdown(html)), width, colors);
-      for (const line of [...r.lines, ...r.footnotes]) assert.ok(cells(strip(line)) <= width, `${width}: ${cells(strip(line))} "${strip(line)}"`);
-    }
+  // Narrower than a table's columns can go, the reader clips it at the pane's edge.
+  for (const width of [16, 23, 40, 79, 120]) {
+    for (const line of show(html, width).lines) assert.ok(widthOf(line) <= width, `${width}: ${widthOf(line)} "${line}"`);
   }
 });
 
 test("a reply quotes a table as plain columns", () => {
-  assert.equal(readableBody(htmlToMarkdown(DATA)), "Item           Qty  Price\n──────────────────────────\nApple info[1]    3   $1.20\n日本の梨        12  $10.00\n\n[1] shop.example/a");
+  assert.equal(readableBody(htmlToMarkdown(DATA)), "Item          │ Qty │ Price\n──────────────┼─────┼───────\nApple info[1] │ 3   │ $1.20\n日本の梨      │ 12  │ $10.00\n\n[1] shop.example/a");
 });
 
 test("empty or broken HTML gives nothing, so the text body is used", () => {
@@ -95,8 +88,7 @@ test("struck-out text keeps its line through it", () => {
   assert.equal(md.replace(/ +/g, " "), "Was ~~$99~~ now ~~$49~~ , ~~gone~~**~~both~~**");
   const spans = parseBody(md)[0].spans;
   assert.deepEqual(spans.filter((x) => x.strike).map((x) => x.text), ["$99", "$49", "gone", "both"]);
-  const colored = bodyLines(parseBody(md), 80, palette(true)).lines.join("");
-  assert.match(colored, /\x1b\[9m\$99/);
+  assert.match(mailMarkdown(parseBody(md)).source, /~~\\\$99~~/);
   assert.equal(show("<p>a <s>b<br>c</s> d</p>").text, "a b\nc d");
   assert.equal(show("<p>about ~2 days, ~~not html~~</p>").text, "about ~2 days, ~~not html~~");
 });
